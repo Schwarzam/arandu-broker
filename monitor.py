@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Live monitor / benchmark for the whole arandu alert pipeline.
+
+Refreshes in place and shows:
+  - Redis .... stream length, total entries added, per-group pending & lag
+  - Postgres . row counts per arandu table and live insert rate
+  - Cutouts .. object directories on disk (and total size with --disk)
+  - Pipeline . produced/s vs ingested/s, backlog, peak & average throughput
+
+Everything is read using the shared config in db.py (.env).
+
+Run:
+    python monitor.py                 # live dashboard, refresh every 1s
+    python monitor.py --interval 2    # slower refresh
+    python monitor.py --once          # single snapshot, then exit
+    python monitor.py --exact         # exact SELECT count(*) (slower, precise)
+    python monitor.py --disk          # also walk cutout dir for total size
+"""
+
+import argparse
+import os
+import time
+from collections import OrderedDict
+
+import redis
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+import db
+
+TABLES = [
+    "dia_object",
+    "dia_source",
+    "dia_forced_source",
+    "ss_source",
+    "mpc_orbits",
+    "alert",
+]
+
+
+def human(n):
+    n = float(n)
+    for unit in ("", "K", "M", "B"):
+        if abs(n) < 1000:
+            return f"{n:.0f}{unit}" if unit == "" else f"{n:.2f}{unit}"
+        n /= 1000
+    return f"{n:.2f}T"
+
+
+def human_bytes(b):
+    b = float(b)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(b) < 1024:
+            return f"{b:.0f} {unit}" if unit == "B" else f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} PB"
+
+
+def rate(state, key, value, now):
+    """Per-second rate of `value` since the previous tick for this key."""
+    prev = state["prev"].get(key)
+    state["prev"][key] = (value, now)
+    if prev is None:
+        return 0.0
+    pv, pt = prev
+    dt = now - pt
+    return (value - pv) / dt if dt > 0 else 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Gatherers
+# --------------------------------------------------------------------------- #
+def _g(d, key, default=None):
+    """Fetch key from a redis reply dict whose keys may be str or bytes."""
+    if key in d:
+        return d[key]
+    return d.get(key.encode(), default)
+
+
+def _decode(v):
+    return v.decode() if isinstance(v, (bytes, bytearray)) else v
+
+
+def gather_redis(r, stream):
+    # The client reads bytes (decode_responses=False) because XINFO STREAM
+    # echoes the stream's first/last entries, which contain the binary Avro
+    # payload and cannot be UTF-8 decoded.
+    d = {"ok": False, "length": 0, "entries_added": 0, "groups": []}
+    try:
+        d["length"] = r.xlen(stream)
+        info = r.xinfo_stream(stream)
+        d["entries_added"] = _g(info, "entries-added") or _g(info, "length") or 0
+        try:
+            groups = r.xinfo_groups(stream)
+        except redis.ResponseError:
+            groups = []
+        d["groups"] = [
+            {
+                "name": _decode(_g(g, "name", "?")),
+                "consumers": _g(g, "consumers", 0),
+                "pending": _g(g, "pending", 0),
+                "lag": _g(g, "lag"),
+            }
+            for g in groups
+        ]
+        d["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        d["error"] = str(exc)
+    return d
+
+
+def gather_pg(database, schema, exact):
+    d = {"ok": False, "counts": OrderedDict((t, 0) for t in TABLES)}
+    try:
+        if exact:
+            for t in TABLES:
+                cur = database.execute_sql(f'SELECT count(*) FROM {schema}."{t}"')
+                d["counts"][t] = cur.fetchone()[0]
+        else:
+            cur = database.execute_sql(
+                "SELECT relname, n_live_tup FROM pg_stat_user_tables "
+                "WHERE schemaname = %s",
+                (schema,),
+            )
+            rows = {row[0]: row[1] for row in cur.fetchall()}
+            for t in TABLES:
+                d["counts"][t] = rows.get(t, 0) or 0
+        d["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        d["error"] = str(exc)
+    return d
+
+
+def gather_cutouts(cutout_dir, with_size):
+    d = {"dir": cutout_dir, "objects": 0, "bytes": None, "exists": True}
+    try:
+        with os.scandir(cutout_dir) as it:
+            d["objects"] = sum(1 for e in it if e.is_dir())
+    except FileNotFoundError:
+        d["exists"] = False
+    if with_size and d["exists"]:
+        total = 0
+        for root, _dirs, files in os.walk(cutout_dir):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        d["bytes"] = total
+    return d
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+def status_dot(ok):
+    return Text("● up", style="bold green") if ok else Text("● down", style="bold red")
+
+
+def render(state, rd, pg, ct, cfg, now):
+    elapsed = max(1e-9, now - state["start"])
+
+    produced = rd.get("entries_added", 0)
+    ingested = pg["counts"].get("alert", 0)
+    prod_rate = rate(state, "produced", produced, now)
+    ing_rate = rate(state, "ingested", ingested, now)
+
+    if state["start_ingested"] is None:
+        state["start_ingested"] = ingested
+    if ing_rate > state["peak_ingest"]:
+        state["peak_ingest"] = ing_rate
+    avg_ingest = (ingested - state["start_ingested"]) / elapsed
+    pending_total = sum(g.get("pending", 0) for g in rd.get("groups", []))
+    backlog = max(0, produced - ingested)
+
+    # ---- Pipeline summary -------------------------------------------------- #
+    pipe = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False)
+    pipe.add_column("metric", style="dim")
+    pipe.add_column("value", justify="right", style="bold")
+    pipe.add_row("produced total", human(produced))
+    pipe.add_row("produced /s", f"[cyan]{prod_rate:,.1f}[/]")
+    pipe.add_row("ingested total", human(ingested))
+    pipe.add_row("ingested /s", f"[green]{ing_rate:,.1f}[/]")
+    pipe.add_row("peak ingest /s", f"{state['peak_ingest']:,.1f}")
+    pipe.add_row("avg ingest /s", f"{avg_ingest:,.1f}")
+    backlog_style = "green" if backlog == 0 else ("yellow" if backlog < 1000 else "red")
+    pipe.add_row("backlog", f"[{backlog_style}]{human(backlog)}[/]")
+    pipe.add_row("unacked (pending)", human(pending_total))
+
+    # ---- Redis ------------------------------------------------------------- #
+    rtab = Table(box=box.SIMPLE, expand=True)
+    rtab.add_column("group", style="cyan")
+    rtab.add_column("consumers", justify="right")
+    rtab.add_column("pending", justify="right")
+    rtab.add_column("lag", justify="right")
+    if rd["ok"]:
+        if rd["groups"]:
+            for g in rd["groups"]:
+                lag = g.get("lag")
+                rtab.add_row(
+                    str(g.get("name", "?")),
+                    str(g.get("consumers", 0)),
+                    human(g.get("pending", 0)),
+                    human(lag) if lag is not None else "-",
+                )
+        else:
+            rtab.add_row("[dim]no consumer groups yet[/]", "", "", "")
+        rsub = Text(
+            f"stream={cfg['stream']}   length={human(rd['length'])}   "
+            f"entries_added={human(rd['entries_added'])}",
+            style="dim",
+        )
+    else:
+        rsub = Text(rd.get("error", "unavailable"), style="red")
+    redis_panel = Panel(
+        Group(rsub, rtab),
+        title=Text.assemble("Redis  ", status_dot(rd["ok"])),
+        border_style="cyan",
+        box=box.ROUNDED,
+    )
+
+    # ---- Postgres ---------------------------------------------------------- #
+    ptab = Table(box=box.SIMPLE, expand=True)
+    ptab.add_column("table", style="magenta")
+    ptab.add_column("rows", justify="right")
+    ptab.add_column("/s", justify="right")
+    if pg["ok"]:
+        for t in TABLES:
+            c = pg["counts"][t]
+            rt = rate(state, f"pg:{t}", c, now)
+            rt_txt = f"[green]{rt:,.0f}[/]" if rt else "[dim]0[/]"
+            ptab.add_row(t, human(c), rt_txt)
+        psub = Text(
+            f"schema={cfg['schema']}   mode={'exact' if cfg['exact'] else 'estimate'}",
+            style="dim",
+        )
+    else:
+        psub = Text(pg.get("error", "unavailable"), style="red")
+    pg_panel = Panel(
+        Group(psub, ptab),
+        title=Text.assemble("Postgres  ", status_dot(pg["ok"])),
+        border_style="magenta",
+        box=box.ROUNDED,
+    )
+
+    # ---- Cutouts ----------------------------------------------------------- #
+    ctab = Table(box=box.SIMPLE, expand=True, show_header=False)
+    ctab.add_column("k", style="dim")
+    ctab.add_column("v", justify="right", style="bold")
+    ctab.add_row("directory", ct["dir"])
+    ctab.add_row("object dirs", human(ct["objects"]))
+    if ct["bytes"] is not None:
+        ctab.add_row("total size", human_bytes(ct["bytes"]))
+    else:
+        ctab.add_row("total size", "[dim]run with --disk[/]")
+    cut_ok = ct["exists"]
+    cut_panel = Panel(
+        ctab,
+        title=Text.assemble("Cutouts  ", status_dot(cut_ok)),
+        border_style="yellow",
+        box=box.ROUNDED,
+    )
+
+    header = Panel(
+        Text.assemble(
+            ("arandu ", "bold white"),
+            ("· pipeline monitor", "dim"),
+            ("      elapsed ", "dim"),
+            (f"{elapsed:,.0f}s", "bold"),
+        ),
+        box=box.HEAVY,
+        border_style="white",
+    )
+
+    body = Table.grid(expand=True, padding=(0, 1))
+    body.add_column(ratio=1)
+    body.add_column(ratio=1)
+    body.add_row(
+        Panel(pipe, title="Pipeline", border_style="green", box=box.ROUNDED),
+        redis_panel,
+    )
+    body.add_row(pg_panel, cut_panel)
+    return Group(header, body)
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    parser.add_argument("--exact", action="store_true", help="Exact count(*) instead of estimate")
+    parser.add_argument("--disk", action="store_true", help="Walk cutout dir for total size")
+    parser.add_argument("--schema", default=db.SCHEMA)
+    parser.add_argument("--stream", default=db.REDIS_STREAM)
+    parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)
+    args = parser.parse_args()
+
+    cfg = {"schema": args.schema, "stream": args.stream, "exact": args.exact}
+    console = Console()
+
+    r = redis.Redis(**db.REDIS, decode_responses=False)
+    database = db.database
+
+    state = {"start": time.time(), "prev": {}, "peak_ingest": 0.0, "start_ingested": None}
+
+    def snapshot():
+        now = time.time()
+        rd = gather_redis(r, args.stream)
+        pg = gather_pg(database, args.schema, args.exact)
+        ct = gather_cutouts(args.cutout_dir, args.disk)
+        return render(state, rd, pg, ct, cfg, now)
+
+    if args.once:
+        console.print(snapshot())
+        return
+
+    try:
+        with Live(snapshot(), console=console, screen=True, refresh_per_second=4) as live:
+            while True:
+                time.sleep(args.interval)
+                live.update(snapshot())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not database.is_closed():
+            database.close()
+
+
+if __name__ == "__main__":
+    main()

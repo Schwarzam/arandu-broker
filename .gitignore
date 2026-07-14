@@ -1,0 +1,9 @@
+rapid_2026*/
+rapid_20260227_jid80695/
+jid1456_alerts.avro
+.env
+data/cutouts/*
+!data/cutouts/.gitkeep
+
+*.pyc
+*.avsc

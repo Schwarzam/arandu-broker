@@ -1,0 +1,10 @@
+redis
+fastavro
+astropy
+numpy
+peewee
+psycopg2-binary
+python-dotenv
+rich
+pandas
+matplotlib
