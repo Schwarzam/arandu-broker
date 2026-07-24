@@ -31,7 +31,7 @@ import fastavro
 import redis
 
 import db
-import models as m
+import db.models as m
 
 STOP = False
 
