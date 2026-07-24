@@ -7,9 +7,9 @@ Install:
     pip install redis fastavro astropy numpy
 
 Run:
-    python rapid_redis_alert_sim.py --rate 20
-    python rapid_redis_alert_sim.py --rate 1 --stream rapid:alerts
-    python rapid_redis_alert_sim.py --rate 50 --max-alerts 10000
+    python3 -m arandu.producer --rate 20
+    python3 -m arandu.producer --rate 1 --stream rapid:alerts
+    python3 -m arandu.producer --rate 50 --max-alerts 10000
 """
 
 import argparse
@@ -26,6 +26,8 @@ import fastavro
 import numpy as np
 import redis
 from astropy.io import fits
+
+from arandu import db
 
 
 SCHEMA_DIR = "alerts_newschema/schema/01/00"
@@ -471,10 +473,10 @@ def encode_avro(schema, alert):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=float, required=True, help="Alerts per second")
-    parser.add_argument("--redis-host", default="localhost")
-    parser.add_argument("--redis-port", type=int, default=6379)
-    parser.add_argument("--redis-db", type=int, default=0)
-    parser.add_argument("--stream", default="rapid:alerts")
+    parser.add_argument("--redis-host", default=db.REDIS["host"])
+    parser.add_argument("--redis-port", type=int, default=db.REDIS["port"])
+    parser.add_argument("--redis-db", type=int, default=db.REDIS["db"])
+    parser.add_argument("--stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--max-alerts", type=int, default=0, help="0 means run forever")
     parser.add_argument("--start-id", type=int, default=9503000001)
     parser.add_argument("--no-history", action="store_true")

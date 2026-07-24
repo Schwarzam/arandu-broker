@@ -2,20 +2,21 @@
 
 ## `monitor.py` stats
 
-Run `python monitor.py` for a live dashboard. It has four panels.
+Run `python3 -m arandu.monitor` for a live dashboard. It has four panels.
 
 ### Pipeline
-End-to-end throughput of producer → Redis → worker → Postgres.
+End-to-end throughput of producer → raw Redis stream → enricher(s) →
+enriched Redis stream → worker → Postgres.
 
 | Stat | Meaning |
 |------|---------|
-| **produced total** | Total alerts ever added to the Redis stream (`XINFO STREAM entries-added`). |
+| **produced total** | Total alerts ever added to the raw Redis stream (`XINFO STREAM entries-added`). |
 | **produced /s** | Rate alerts are being pushed into Redis, since the last refresh. |
 | **ingested total** | Rows in the `alert` table = alerts fully written to Postgres. |
 | **ingested /s** | Rate alerts are being written to Postgres, since the last refresh. |
 | **peak ingest /s** | Highest ingest rate seen since the monitor started. |
 | **avg ingest /s** | Average ingest rate over the whole monitor session. |
-| **backlog** | `produced − ingested`: alerts in Redis not yet in the DB. Green = 0 (caught up), yellow = falling behind, red = far behind. |
+| **backlog** | `produced − ingested`: raw alerts produced but not yet ingested into Postgres. Green = 0 (caught up), yellow = falling behind, red = far behind. |
 | **unacked (pending)** | Messages delivered to a worker but not yet `XACK`'d (in flight or from a crashed worker). |
 
 ### Redis
@@ -48,6 +49,86 @@ Status dot green when reachable. Sub-line shows the schema and count mode
 
 **Flags:** `--interval N` (refresh seconds), `--once` (single snapshot),
 `--exact` (exact row counts), `--disk` (compute cutout size).
+
+---
+
+## Enrichment stage
+
+The enrichment layer sits between the producer and the Postgres ingest worker:
+
+`arandu.producer` → raw Redis stream → `arandu.enricher` → enriched Redis stream → `arandu.worker`
+
+`enricher.py` consumes from the raw stream using a Redis consumer group, decodes
+the Avro payload, calls a plugin, re-encodes the enriched alert, writes it to
+the enriched stream, and only then `XACK`s the raw message. This means:
+
+- multiple enrichers can run in parallel in the same consumer group
+- each raw alert is handled by one enricher instance
+- if an enricher crashes before publishing, the message stays pending and can be reclaimed
+- if it crashes after publishing but before `XACK`, the raw alert can be replayed, so plugins should remain idempotent
+
+### Plugin contract
+
+A plugin is a Python module with a callable named `enrich_alert`.
+
+Supported forms:
+
+- `enrich_alert(alert)`
+- `enrich_alert(alert, context)`
+
+The function must return a full enriched alert dict matching the existing Avro
+schema. The current example plugin is [simple_classifier.py](/home/schwarz/arandu/arandu/enrichers/simple_classifier.py:1).
+
+### Enrichment context
+
+If the plugin accepts a second argument, `enricher.py` passes an
+`EnrichmentContext` instance from [enrichment.py](/home/schwarz/arandu/arandu/enrichment.py:1).
+
+That context gives controlled access to Postgres-backed history:
+
+- `context.get_alert_row(dia_source_id)`
+- `context.get_dia_source(dia_source_id)`
+- `context.get_object_history(dia_object_id, limit=None, before_mjd=None, newest_first=True)`
+- `context.count_object_history(dia_object_id, before_mjd=None)`
+
+Control knobs live in the enricher process, not inside each plugin:
+
+- `--history-limit N`: default max rows returned by `get_object_history`
+- `--disable-db-history`: blocks all DB history access from plugins
+
+This is the intended path when an enriched alert needs prior detections already
+ingested into Postgres. For example, a plugin can fetch all earlier `dia_source`
+rows for the same `diaObjectId`, limited to rows with `midpointMjdTai` older
+than the current alert.
+
+### Adding another plugin
+
+1. Create a new file under `arandu/enrichers/`, for example `arandu/enrichers/my_plugin.py`.
+2. Export `enrich_alert(alert)` or `enrich_alert(alert, context)`.
+3. Return the full alert dict after modifying only the fields you want to enrich.
+4. Run the enricher with `--plugin arandu.enrichers.my_plugin`.
+
+Minimal example:
+
+```python
+def enrich_alert(alert, context):
+    dia_source = dict(alert["diaSource"])
+    history = context.get_object_history(
+        dia_source.get("diaObjectId"),
+        before_mjd=dia_source.get("midpointMjdTai"),
+        limit=20,
+    )
+
+    enriched = dict(alert)
+    enriched["observation_reason"] = f"history_rows={len(history)}"
+    return enriched
+```
+
+### Operational notes
+
+- DB-backed history only works for alerts whose earlier detections are already in Postgres.
+- A brand-new object may legitimately have zero history rows.
+- If you need stronger control, keep all DB history access inside `context` methods rather than opening ad hoc DB queries inside plugins.
 
 ---
 

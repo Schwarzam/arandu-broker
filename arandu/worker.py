@@ -15,9 +15,9 @@ Install:
     pip install redis fastavro peewee psycopg2-binary python-dotenv
 
 Run:
-    python models.py          # once, to create the tables
-    python worker.py
-    python worker.py --consumer worker-2 --batch 100 --no-cutouts
+    python3 -m arandu.models          # once, to create the tables
+    python3 -m arandu.worker
+    python3 -m arandu.worker --consumer worker-2 --batch 100 --no-cutouts
 """
 
 import argparse
@@ -25,15 +25,20 @@ import io
 import json
 import os
 import signal
+import socket
 import sys
 
 import fastavro
 import redis
 
-import db
-import db.models as m
+from arandu import db
+from arandu import models as m
 
 STOP = False
+
+
+def default_consumer_name(prefix):
+    return f"{prefix}-{socket.gethostname()}"
 
 
 def handle_stop(signum, frame):
@@ -145,11 +150,15 @@ def drain(r, schema_cache, args, messages):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--consumer", default="worker-1", help="Unique consumer name")
+    parser.add_argument(
+        "--consumer",
+        default=default_consumer_name("worker"),
+        help="Unique consumer name",
+    )
     parser.add_argument("--batch", type=int, default=50)
     parser.add_argument("--block-ms", type=int, default=5000)
-    parser.add_argument("--stream", default=db.REDIS_STREAM)
-    parser.add_argument("--group", default=db.REDIS_GROUP)
+    parser.add_argument("--stream", default=db.REDIS_ENRICHED_STREAM)
+    parser.add_argument("--group", default=db.REDIS_INGEST_GROUP)
     parser.add_argument("--min-idle-ms", type=int, default=60000,
                         help="Reclaim messages pending longer than this on startup")
     parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)

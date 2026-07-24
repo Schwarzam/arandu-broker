@@ -2,12 +2,12 @@
 """Peewee models for the arandu broker (RAPID v01.00 alerts).
 
 Field/attribute names match the Avro field names exactly, so the worker can
-insert decoded records straight into a model with `Model.insert(record_dict)`.
+insert decoded records straight into a model with ``Model.insert(record_dict)``.
 
 Running this file creates the schema, the q3c extension, all tables and the
 q3c spatial indexes:
 
-    python models.py
+    python3 -m arandu.models
 """
 
 from peewee import (
@@ -23,7 +23,7 @@ from peewee import (
     TextField,
 )
 
-import db
+from arandu import db
 
 ROMAN_FILTERS = ["F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"]
 
@@ -50,7 +50,6 @@ class DiaObject(BaseModel):
         table_name = "dia_object"
 
 
-# Per-band flux summary columns on dia_object.
 for _band in ROMAN_FILTERS:
     DiaObject._meta.add_field(f"{_band}PsfFluxMean", FloatField(null=True))
     DiaObject._meta.add_field(f"{_band}PsfFluxSigma", FloatField(null=True))
@@ -183,7 +182,7 @@ class Alert(BaseModel):
     diaSourceId = BigIntegerField(primary_key=True)
     observation_reason = TextField(null=True)
     target_name = TextField(null=True)
-    cutoutDifference = TextField(null=True)  # URL served by nginx, NULL if not saved
+    cutoutDifference = TextField(null=True)
     cutoutScience = TextField(null=True)
     cutoutTemplate = TextField(null=True)
     ingested_at = DateTimeField(constraints=[SQL("DEFAULT now()")], index=True)
@@ -197,17 +196,17 @@ ALL_MODELS = [DiaObject, DiaSource, DiaForcedSource, SsSource, McpOrbits, Alert]
 
 def create_all():
     """Create schema, q3c extension, tables and q3c spatial indexes."""
-    s = db.SCHEMA
-    db.database.execute_sql(f"CREATE SCHEMA IF NOT EXISTS {s}")
+    schema = db.SCHEMA
+    db.database.execute_sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     db.database.execute_sql("CREATE EXTENSION IF NOT EXISTS q3c")
     db.database.create_tables(ALL_MODELS)
     db.database.execute_sql(
         f'CREATE INDEX IF NOT EXISTS dia_source_q3c_idx '
-        f'ON {s}.dia_source (q3c_ang2ipix("ra", "dec"))'
+        f'ON {schema}.dia_source (q3c_ang2ipix("ra", "dec"))'
     )
     db.database.execute_sql(
         f'CREATE INDEX IF NOT EXISTS dia_object_q3c_idx '
-        f'ON {s}.dia_object (q3c_ang2ipix("ra", "dec"))'
+        f'ON {schema}.dia_object (q3c_ang2ipix("ra", "dec"))'
     )
 
 

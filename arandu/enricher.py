@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Redis Stream -> enrichment -> Redis Stream worker.
+
+Consumes raw alerts from a Redis consumer group, decodes the Avro payload,
+applies a user-supplied enrichment function, then publishes the enriched alert
+to a second Redis stream. The source message is only XACK'd after the enriched
+message has been written.
+
+Run:
+    python3 -m arandu.enricher
+    python3 -m arandu.enricher --consumer enricher-2
+    python3 -m arandu.enricher --plugin arandu.enrichers.simple_classifier
+"""
+
+import argparse
+import importlib
+import inspect
+import io
+import json
+import signal
+import socket
+import sys
+from datetime import datetime, timezone
+
+import fastavro
+import redis
+
+from arandu import db
+from arandu.enrichment import EnrichmentContext
+
+STOP = False
+
+
+def default_consumer_name(prefix):
+    return f"{prefix}-{socket.gethostname()}"
+
+
+def handle_stop(signum, frame):
+    del signum, frame
+    global STOP
+    STOP = True
+
+
+signal.signal(signal.SIGINT, handle_stop)
+signal.signal(signal.SIGTERM, handle_stop)
+
+
+def get_writer_schema(client, cache, schema_key):
+    if schema_key not in cache:
+        raw = client.get(schema_key)
+        if raw is None:
+            raise RuntimeError(f"Avro schema not found at Redis key {schema_key!r}")
+        cache[schema_key] = json.loads(raw)
+    return cache[schema_key]
+
+
+def load_plugin(module_name):
+    module = importlib.import_module(module_name)
+    enrich = getattr(module, "enrich_alert", None)
+    if enrich is None or not callable(enrich):
+        raise TypeError(f"{module_name!r} must export callable enrich_alert(alert)")
+    return enrich
+
+
+def call_plugin(enrich_alert, alert, context):
+    params = inspect.signature(enrich_alert).parameters
+    if len(params) >= 2:
+        return enrich_alert(alert, context)
+    return enrich_alert(alert)
+
+
+def encode_avro(schema, alert):
+    buf = io.BytesIO()
+    fastavro.schemaless_writer(buf, schema, alert)
+    return buf.getvalue()
+
+
+def enrich_message(client, schema_cache, enrich_alert, context, args, msg_id, fields):
+    schema_key = fields[b"schema_key"].decode()
+    writer_schema = get_writer_schema(client, schema_cache, schema_key)
+    alert = fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
+    enriched = call_plugin(enrich_alert, alert, context)
+    if enriched is None:
+        raise RuntimeError("enrich_alert returned None")
+
+    payload = encode_avro(writer_schema, enriched)
+    client.xadd(
+        args.output_stream,
+        {
+            b"schema": fields.get(b"schema", b"rapid.v01_00.alert"),
+            b"schema_key": schema_key.encode("utf-8"),
+            b"diaSourceId": str(enriched["diaSourceId"]).encode("utf-8"),
+            b"created_utc": fields.get(
+                b"created_utc",
+                datetime.now(timezone.utc).isoformat().encode("utf-8"),
+            ),
+            b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
+            b"enriched_by": args.consumer.encode("utf-8"),
+            b"source_msg_id": msg_id if isinstance(msg_id, bytes) else str(msg_id).encode("utf-8"),
+            b"payload": payload,
+        },
+    )
+
+
+def drain(client, schema_cache, enrich_alert, context, args, messages):
+    ack_ids = []
+    for msg_id, fields in messages:
+        try:
+            enrich_message(client, schema_cache, enrich_alert, context, args, msg_id, fields)
+            ack_ids.append(msg_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
+    return ack_ids
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--consumer",
+        default=default_consumer_name("enricher"),
+        help="Unique consumer name",
+    )
+    parser.add_argument("--batch", type=int, default=50)
+    parser.add_argument("--block-ms", type=int, default=5000)
+    parser.add_argument("--input-stream", default=db.REDIS_RAW_STREAM)
+    parser.add_argument("--output-stream", default=db.REDIS_ENRICHED_STREAM)
+    parser.add_argument("--group", default=db.REDIS_ENRICH_GROUP)
+    parser.add_argument(
+        "--min-idle-ms",
+        type=int,
+        default=60000,
+        help="Reclaim messages pending longer than this on startup",
+    )
+    parser.add_argument(
+        "--plugin",
+        default="arandu.enrichers.simple_classifier",
+        help="Import path exposing enrich_alert(alert)",
+    )
+    parser.add_argument(
+        "--history-limit",
+        type=int,
+        default=50,
+        help="Default max number of DB history rows a plugin may fetch per alert",
+    )
+    parser.add_argument(
+        "--disable-db-history",
+        action="store_true",
+        help="Disallow enrichment plugins from reading history from Postgres",
+    )
+    args = parser.parse_args()
+
+    enrich_alert = load_plugin(args.plugin)
+    client = redis.Redis(**db.REDIS, decode_responses=False)
+    client.ping()
+    context = EnrichmentContext(
+        history_limit=args.history_limit,
+        allow_db_history=not args.disable_db_history,
+    )
+    if context.allow_db_history:
+        db.database.connect(reuse_if_open=True)
+
+    try:
+        client.xgroup_create(args.input_stream, args.group, id="0", mkstream=True)
+    except redis.ResponseError as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+    schema_cache = {}
+    total = 0
+
+    print(
+        f"enricher {args.consumer}: {args.input_stream} -> {args.output_stream} "
+        f"(group {args.group}, plugin={args.plugin})",
+        flush=True,
+    )
+
+    cursor = "0-0"
+    while not STOP:
+        claimed_cursor, claimed, _ = client.xautoclaim(
+            args.input_stream,
+            args.group,
+            args.consumer,
+            min_idle_time=args.min_idle_ms,
+            start_id=cursor,
+            count=args.batch,
+        )
+        if claimed:
+            ack_ids = drain(client, schema_cache, enrich_alert, context, args, claimed)
+            if ack_ids:
+                client.xack(args.input_stream, args.group, *ack_ids)
+                total += len(ack_ids)
+        cursor = claimed_cursor
+        if cursor in (b"0-0", "0-0"):
+            break
+
+    while not STOP:
+        resp = client.xreadgroup(
+            args.group,
+            args.consumer,
+            {args.input_stream: ">"},
+            count=args.batch,
+            block=args.block_ms,
+        )
+        if not resp:
+            continue
+        for _stream, messages in resp:
+            ack_ids = drain(client, schema_cache, enrich_alert, context, args, messages)
+            if ack_ids:
+                client.xack(args.input_stream, args.group, *ack_ids)
+                total += len(ack_ids)
+                print(f"acked={len(ack_ids)} total={total}", flush=True)
+
+    if not db.database.is_closed():
+        db.database.close()
+    print(f"stopped total={total}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

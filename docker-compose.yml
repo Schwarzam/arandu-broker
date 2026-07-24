@@ -1,4 +1,15 @@
 services:
+  db-init:
+    build: .
+    profiles: ["setup"]
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.models
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -16,6 +27,60 @@ services:
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./data/cutouts:/usr/share/nginx/html/cutouts:ro
+
+  producer:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.producer --rate ${ALERT_RATE:-5} --no-cutouts
+
+  enricher:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.enricher --plugin ${ENRICHER_PLUGIN:-arandu.enrichers.simple_classifier}
+
+  worker:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.worker
+
+  monitor:
+    build: .
+    profiles: ["monitor"]
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app:ro
+    command: python3 -m arandu.monitor
+    stdin_open: true
+    tty: true
 
 volumes:
   redis-data:

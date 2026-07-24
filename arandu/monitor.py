@@ -10,11 +10,11 @@ Refreshes in place and shows:
 Everything is read using the shared config in db.py (.env).
 
 Run:
-    python monitor.py                 # live dashboard, refresh every 1s
-    python monitor.py --interval 2    # slower refresh
-    python monitor.py --once          # single snapshot, then exit
-    python monitor.py --exact         # exact SELECT count(*) (slower, precise)
-    python monitor.py --disk          # also walk cutout dir for total size
+    python3 -m arandu.monitor                 # live dashboard, refresh every 1s
+    python3 -m arandu.monitor --interval 2    # slower refresh
+    python3 -m arandu.monitor --once          # single snapshot, then exit
+    python3 -m arandu.monitor --exact         # exact SELECT count(*) (slower, precise)
+    python3 -m arandu.monitor --disk          # also walk cutout dir for total size
 """
 
 import argparse
@@ -30,7 +30,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-import db
+from arandu import db
 
 TABLES = [
     "dia_object",
@@ -295,7 +295,7 @@ def main():
     parser.add_argument("--exact", action="store_true", help="Exact count(*) instead of estimate")
     parser.add_argument("--disk", action="store_true", help="Walk cutout dir for total size")
     parser.add_argument("--schema", default=db.SCHEMA)
-    parser.add_argument("--stream", default=db.REDIS_STREAM)
+    parser.add_argument("--stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)
     args = parser.parse_args()
 
