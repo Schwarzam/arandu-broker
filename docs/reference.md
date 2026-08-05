@@ -16,8 +16,9 @@ enriched Redis stream → worker → Postgres.
 | **ingested /s** | Rate alerts are being written to Postgres, since the last refresh. |
 | **peak ingest /s** | Highest ingest rate seen since the monitor started. |
 | **avg ingest /s** | Average ingest rate over the whole monitor session. |
-| **backlog** | `produced − ingested`: raw alerts produced but not yet ingested into Postgres. Green = 0 (caught up), yellow = falling behind, red = far behind. |
+| **redis lag** | Current unread backlog reported by the Redis consumer group. This is the best live queue-depth signal. |
 | **unacked (pending)** | Messages delivered to a worker but not yet `XACK`'d (in flight or from a crashed worker). |
+| **lifetime deficit** | `produced − ingested`: cumulative historical gap between total raw alerts ever produced and total alerts written to Postgres. This can stay high even when current producer and worker rates match. |
 
 ### Redis
 Status dot is green when Redis is reachable. Sub-line shows `stream`, `length`
@@ -95,11 +96,21 @@ Control knobs live in the enricher process, not inside each plugin:
 
 - `--history-limit N`: default max rows returned by `get_object_history`
 - `--disable-db-history`: blocks all DB history access from plugins
+- `--history-mode {payload,db,both}`: choose whether enrichment history comes from the alert payload, Postgres, or a merged view of both
 
 This is the intended path when an enriched alert needs prior detections already
 ingested into Postgres. For example, a plugin can fetch all earlier `dia_source`
 rows for the same `diaObjectId`, limited to rows with `midpointMjdTai` older
 than the current alert.
+
+The example classifier now uses the selected history source through
+`context.count_selected_history(alert)`:
+
+- `payload`: count only `prvDiaSources` embedded in the incoming alert
+- `db`: count only older `dia_source` rows already stored in Postgres
+- `both`: merge DB and payload history, de-duplicated by `diaSourceId`
+
+`--disable-db-history` is only valid together with `--history-mode payload`.
 
 ### Adding another plugin
 
@@ -112,12 +123,7 @@ Minimal example:
 
 ```python
 def enrich_alert(alert, context):
-    dia_source = dict(alert["diaSource"])
-    history = context.get_object_history(
-        dia_source.get("diaObjectId"),
-        before_mjd=dia_source.get("midpointMjdTai"),
-        limit=20,
-    )
+    history = context.get_selected_history(alert, limit=20)
 
     enriched = dict(alert)
     enriched["observation_reason"] = f"history_rows={len(history)}"

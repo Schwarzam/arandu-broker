@@ -12,12 +12,11 @@ def enrich_alert(alert, context=None):
     flux = float(dia_source.get("psfFlux") or 0.0)
     extendedness = float(dia_source.get("extendedness") or 0.0)
     history_count = 0
+    history_mode = "none"
 
     if context is not None:
-        history_count = context.count_object_history(
-            dia_source.get("diaObjectId"),
-            before_mjd=dia_source.get("midpointMjdTai"),
-        )
+        history_count = context.count_selected_history(alert)
+        history_mode = context.history_mode
 
     score = 0.0
     score += min(1.0, snr / 30.0) * 0.5
@@ -39,5 +38,7 @@ def enrich_alert(alert, context=None):
     enriched = dict(alert)
     enriched["diaSource"] = dia_source
     enriched["observation_reason"] = label
-    enriched["target_name"] = f"simple-classifier:{label}:history={history_count}"
+    enriched["target_name"] = (
+        f"simple-classifier:{label}:history_mode={history_mode}:history={history_count}"
+    )
     return enriched

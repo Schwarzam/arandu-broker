@@ -15,9 +15,12 @@ services:
     restart: unless-stopped
     ports:
       - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis-data:/data
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --save
+      - ""
 
   nginx:
     image: nginx:alpine
@@ -39,7 +42,7 @@ services:
       - redis
     volumes:
       - .:/app
-    command: python3 -m arandu.producer --rate ${ALERT_RATE:-5} --no-cutouts
+    command: python3 -m arandu.producer --rate ${ALERT_RATE:-10}
 
   enricher:
     build: .
@@ -82,5 +85,3 @@ services:
     stdin_open: true
     tty: true
 
-volumes:
-  redis-data:

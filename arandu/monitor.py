@@ -5,7 +5,7 @@ Refreshes in place and shows:
   - Redis .... stream length, total entries added, per-group pending & lag
   - Postgres . row counts per arandu table and live insert rate
   - Cutouts .. object directories on disk (and total size with --disk)
-  - Pipeline . produced/s vs ingested/s, backlog, peak & average throughput
+  - Pipeline . rates plus both live Redis backlog and lifetime ingest deficit
 
 Everything is read using the shared config in db.py (.env).
 
@@ -175,7 +175,9 @@ def render(state, rd, pg, ct, cfg, now):
         state["peak_ingest"] = ing_rate
     avg_ingest = (ingested - state["start_ingested"]) / elapsed
     pending_total = sum(g.get("pending", 0) for g in rd.get("groups", []))
-    backlog = max(0, produced - ingested)
+    lag_values = [g.get("lag") for g in rd.get("groups", []) if g.get("lag") is not None]
+    live_lag = max(lag_values) if lag_values else 0
+    deficit = max(0, produced - ingested)
 
     # ---- Pipeline summary -------------------------------------------------- #
     pipe = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False)
@@ -187,9 +189,11 @@ def render(state, rd, pg, ct, cfg, now):
     pipe.add_row("ingested /s", f"[green]{ing_rate:,.1f}[/]")
     pipe.add_row("peak ingest /s", f"{state['peak_ingest']:,.1f}")
     pipe.add_row("avg ingest /s", f"{avg_ingest:,.1f}")
-    backlog_style = "green" if backlog == 0 else ("yellow" if backlog < 1000 else "red")
-    pipe.add_row("backlog", f"[{backlog_style}]{human(backlog)}[/]")
+    lag_style = "green" if live_lag == 0 else ("yellow" if live_lag < 1000 else "red")
+    deficit_style = "green" if deficit == 0 else ("yellow" if deficit < 1000 else "red")
+    pipe.add_row("redis lag", f"[{lag_style}]{human(live_lag)}[/]")
     pipe.add_row("unacked (pending)", human(pending_total))
+    pipe.add_row("lifetime deficit", f"[{deficit_style}]{human(deficit)}[/]")
 
     # ---- Redis ------------------------------------------------------------- #
     rtab = Table(box=box.SIMPLE, expand=True)

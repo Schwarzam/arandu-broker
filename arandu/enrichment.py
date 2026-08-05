@@ -5,17 +5,28 @@ from peewee import fn
 from arandu import db
 from arandu import models as m
 
+VALID_HISTORY_MODES = {"payload", "db", "both"}
+
 
 class EnrichmentContext:
     """Controlled access to shared resources for enrichment plugins."""
 
-    def __init__(self, history_limit=50, allow_db_history=True):
+    def __init__(self, history_limit=50, allow_db_history=True, history_mode="db"):
+        if history_mode not in VALID_HISTORY_MODES:
+            raise ValueError(
+                f"history_mode must be one of {sorted(VALID_HISTORY_MODES)}, got {history_mode!r}"
+            )
         self.history_limit = history_limit
         self.allow_db_history = allow_db_history
+        self.history_mode = history_mode
 
     def _ensure_db(self):
         if db.database.is_closed():
             db.database.connect(reuse_if_open=True)
+
+    def get_payload_history(self, alert):
+        """Return historical dia_source rows embedded in the alert payload."""
+        return list(alert.get("prvDiaSources") or [])
 
     def get_alert_row(self, dia_source_id):
         """Return the alert row for a diaSourceId, or None if missing."""
@@ -84,3 +95,58 @@ class EnrichmentContext:
         if before_mjd is not None:
             query = query.where(m.DiaSource.midpointMjdTai < before_mjd)
         return query.scalar() or 0
+
+    def get_selected_history(self, alert, *, limit=None, newest_first=True):
+        """Return history rows using the configured source selection."""
+        dia_source = alert["diaSource"]
+        payload_history = self.get_payload_history(alert)
+
+        if self.history_mode == "payload":
+            rows = payload_history
+        elif self.history_mode == "db":
+            rows = self.get_object_history(
+                dia_source.get("diaObjectId"),
+                limit=limit,
+                before_mjd=dia_source.get("midpointMjdTai"),
+                newest_first=newest_first,
+            )
+        else:
+            db_rows = self.get_object_history(
+                dia_source.get("diaObjectId"),
+                limit=limit,
+                before_mjd=dia_source.get("midpointMjdTai"),
+                newest_first=newest_first,
+            )
+            seen_ids = {row.get("diaSourceId") for row in db_rows}
+            extra_payload = [
+                row for row in payload_history if row.get("diaSourceId") not in seen_ids
+            ]
+            rows = db_rows + extra_payload
+
+        row_limit = self.history_limit if limit is None else limit
+        if row_limit and row_limit > 0:
+            return rows[:row_limit]
+        return rows
+
+    def count_selected_history(self, alert):
+        """Return history count using the configured source selection."""
+        dia_source = alert["diaSource"]
+        payload_count = len(self.get_payload_history(alert))
+
+        if self.history_mode == "payload":
+            return payload_count
+        if self.history_mode == "db":
+            return self.count_object_history(
+                dia_source.get("diaObjectId"),
+                before_mjd=dia_source.get("midpointMjdTai"),
+            )
+
+        db_rows = self.get_object_history(
+            dia_source.get("diaObjectId"),
+            before_mjd=dia_source.get("midpointMjdTai"),
+        )
+        seen_ids = {row.get("diaSourceId") for row in db_rows}
+        extra_payload = sum(
+            1 for row in self.get_payload_history(alert) if row.get("diaSourceId") not in seen_ids
+        )
+        return len(db_rows) + extra_payload

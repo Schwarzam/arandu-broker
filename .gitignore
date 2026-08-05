@@ -11,3 +11,8 @@ data/cutouts/*
 __pycache__/
 **/__pycache__/
 .ipynb_checkpoints/
+
+notebooks/data
+notebooks/tmpvon1xlkl
+notebooks/hybrid_qnn_mnist.pt
+notebooks/teste_quant.ipynb

@@ -26,7 +26,7 @@ import fastavro
 import redis
 
 from arandu import db
-from arandu.enrichment import EnrichmentContext
+from arandu.enrichment import EnrichmentContext, VALID_HISTORY_MODES
 
 STOP = False
 
@@ -147,6 +147,12 @@ def main():
         action="store_true",
         help="Disallow enrichment plugins from reading history from Postgres",
     )
+    parser.add_argument(
+        "--history-mode",
+        choices=sorted(VALID_HISTORY_MODES),
+        default="db",
+        help="History source for enrichment plugins: payload, db, or both",
+    )
     args = parser.parse_args()
 
     enrich_alert = load_plugin(args.plugin)
@@ -155,7 +161,10 @@ def main():
     context = EnrichmentContext(
         history_limit=args.history_limit,
         allow_db_history=not args.disable_db_history,
+        history_mode=args.history_mode,
     )
+    if args.history_mode in {"db", "both"} and not context.allow_db_history:
+        raise ValueError("--disable-db-history cannot be combined with --history-mode db/both")
     if context.allow_db_history:
         db.database.connect(reuse_if_open=True)
 
@@ -170,7 +179,7 @@ def main():
 
     print(
         f"enricher {args.consumer}: {args.input_stream} -> {args.output_stream} "
-        f"(group {args.group}, plugin={args.plugin})",
+        f"(group {args.group}, plugin={args.plugin}, history_mode={args.history_mode})",
         flush=True,
     )
 
