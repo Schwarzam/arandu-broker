@@ -27,6 +27,7 @@ import os
 import signal
 import socket
 import sys
+from collections import defaultdict
 
 import fastavro
 import redis
@@ -58,6 +59,25 @@ def upsert(model, row):
     model.insert(row).on_conflict_ignore().execute()
 
 
+def upsert_many(model, rows, chunk_size=200):
+    """Bulk insert rows for one model, ignoring primary-key conflicts."""
+    if not rows:
+        return
+
+    pk_name = model._meta.primary_key.name
+    deduped = []
+    seen = set()
+    for row in rows:
+        pk_value = row.get(pk_name)
+        if pk_value in seen:
+            continue
+        seen.add(pk_value)
+        deduped.append(row)
+
+    for start in range(0, len(deduped), chunk_size):
+        model.insert_many(deduped[start:start + chunk_size]).on_conflict_ignore().execute()
+
+
 CUTOUTS = (
     ("cutoutDifference", "difference"),
     ("cutoutScience", "science"),
@@ -80,43 +100,70 @@ def save_cutout(root, base_url, dia_id, kind, data):
     return f"{base_url.rstrip('/')}/{dia_id}/{fname}"
 
 
+def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
+    """Convert one decoded alert into per-table rows ready for insertion."""
+    rows = defaultdict(list)
+
+    obj = alert.get("diaObject")
+    if obj is not None:
+        rows[m.DiaObject].append(obj)
+
+    rows[m.DiaSource].append(alert["diaSource"])
+
+    for prev in alert.get("prvDiaSources") or []:
+        rows[m.DiaSource].append(prev)
+
+    for fs in alert.get("prvDiaForcedSources") or []:
+        rows[m.DiaForcedSource].append(fs)
+
+    ss = alert.get("ssSource")
+    if ss is not None:
+        rows[m.SsSource].append(ss)
+
+    orb = alert.get("mpc_orbits")
+    if orb is not None:
+        rows[m.McpOrbits].append(orb)
+
+    dia_id = alert["diaSourceId"]
+    alert_row = {
+        "diaSourceId": dia_id,
+        "observation_reason": alert.get("observation_reason"),
+        "target_name": alert.get("target_name"),
+    }
+    for field, kind in CUTOUTS:
+        if save_cutouts:
+            alert_row[field] = save_cutout(
+                cutout_dir, cutout_base_url, dia_id, kind, alert.get(field)
+            )
+        else:
+            alert_row[field] = None
+    rows[m.Alert].append(alert_row)
+    return rows
+
+
+def ingest_batch(alerts, save_cutouts, cutout_dir, cutout_base_url):
+    """Write a decoded alert batch in one transaction using bulk inserts."""
+    batched_rows = defaultdict(list)
+    for alert in alerts:
+        alert_rows = build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url)
+        for model, rows in alert_rows.items():
+            batched_rows[model].extend(rows)
+
+    with db.database.atomic():
+        for model in (
+            m.DiaObject,
+            m.DiaSource,
+            m.DiaForcedSource,
+            m.SsSource,
+            m.McpOrbits,
+            m.Alert,
+        ):
+            upsert_many(model, batched_rows.get(model, ()))
+
+
 def ingest_alert(alert, save_cutouts, cutout_dir, cutout_base_url):
     """Write one decoded alert and all of its nested records in one txn."""
-    with db.database.atomic():
-        obj = alert.get("diaObject")
-        if obj is not None:
-            upsert(m.DiaObject, obj)
-
-        upsert(m.DiaSource, alert["diaSource"])
-
-        for prev in alert.get("prvDiaSources") or []:
-            upsert(m.DiaSource, prev)
-
-        for fs in alert.get("prvDiaForcedSources") or []:
-            upsert(m.DiaForcedSource, fs)
-
-        ss = alert.get("ssSource")
-        if ss is not None:
-            upsert(m.SsSource, ss)
-
-        orb = alert.get("mpc_orbits")
-        if orb is not None:
-            upsert(m.McpOrbits, orb)
-
-        dia_id = alert["diaSourceId"]
-        alert_row = {
-            "diaSourceId": dia_id,
-            "observation_reason": alert.get("observation_reason"),
-            "target_name": alert.get("target_name"),
-        }
-        for field, kind in CUTOUTS:
-            if save_cutouts:
-                alert_row[field] = save_cutout(
-                    cutout_dir, cutout_base_url, dia_id, kind, alert.get(field)
-                )
-            else:
-                alert_row[field] = None
-        upsert(m.Alert, alert_row)
+    ingest_batch([alert], save_cutouts, cutout_dir, cutout_base_url)
 
 
 def get_writer_schema(r, cache, schema_key):
@@ -129,22 +176,50 @@ def get_writer_schema(r, cache, schema_key):
     return cache[schema_key]
 
 
-def process_message(r, schema_cache, args, fields):
+def decode_message(r, schema_cache, fields):
     schema_key = fields[b"schema_key"].decode()
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
-    alert = fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
-    ingest_alert(alert, args.save_cutouts, args.cutout_dir, args.cutout_base_url)
+    return fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
 
 
 def drain(r, schema_cache, args, messages):
     """Decode + insert a batch of (msg_id, fields); return ids to ACK."""
+    decoded = []
     ack_ids = []
     for msg_id, fields in messages:
         try:
-            process_message(r, schema_cache, args, fields)
-            ack_ids.append(msg_id)
+            decoded.append((msg_id, decode_message(r, schema_cache, fields)))
         except Exception as exc:  # noqa: BLE001 - keep worker alive, leave msg pending
             print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
+
+    if not decoded:
+        return ack_ids
+
+    try:
+        ingest_batch(
+            [alert for _, alert in decoded],
+            args.save_cutouts,
+            args.cutout_dir,
+            args.cutout_base_url,
+        )
+        ack_ids.extend(msg_id for msg_id, _ in decoded)
+    except Exception as exc:  # noqa: BLE001 - isolate bad rows without dropping the batch
+        print(
+            f"ERROR batch insert ({len(decoded)} alerts): {exc}; falling back to per-alert inserts",
+            file=sys.stderr,
+            flush=True,
+        )
+        for msg_id, alert in decoded:
+            try:
+                ingest_alert(
+                    alert,
+                    args.save_cutouts,
+                    args.cutout_dir,
+                    args.cutout_base_url,
+                )
+                ack_ids.append(msg_id)
+            except Exception as single_exc:  # noqa: BLE001 - keep worker alive, leave msg pending
+                print(f"ERROR msg {msg_id!r}: {single_exc}", file=sys.stderr, flush=True)
     return ack_ids
 
 

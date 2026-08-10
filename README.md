@@ -33,6 +33,7 @@ THE broker
 
   # 6. Ingest enriched alerts into Postgres
   python3 -m arandu.worker
+  python3 -m arandu.worker --consumer worker-2
 
   # 7. Live dashboard
   python3 -m arandu.monitor
@@ -54,6 +55,9 @@ Run the pipeline:
 
 Scale enrichers horizontally:
   docker compose up -d --scale enricher=3 enricher
+
+Scale workers horizontally:
+  docker compose up -d --scale worker=3 worker
 
 Run the monitor attached to your terminal:
   docker compose run --rm monitor
