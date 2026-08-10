@@ -16,12 +16,13 @@ enriched Redis stream → worker → Postgres.
 | **ingested /s** | Rate alerts are being written to Postgres, since the last refresh. |
 | **peak ingest /s** | Highest ingest rate seen since the monitor started. |
 | **avg ingest /s** | Average ingest rate over the whole monitor session. |
-| **redis lag** | Current unread backlog reported by the Redis consumer group. This is the best live queue-depth signal. |
-| **unacked (pending)** | Messages delivered to a worker but not yet `XACK`'d (in flight or from a crashed worker). |
+| **redis lag** | Current unread backlog on the ingest stream consumed by the DB worker. This is the best live queue-depth signal for Postgres ingest. |
+| **unacked (pending)** | Ingest-stream messages delivered to a worker but not yet `XACK`'d (in flight or from a crashed worker). |
 | **lifetime deficit** | `produced − ingested`: cumulative historical gap between total raw alerts ever produced and total alerts written to Postgres. This can stay high even when current producer and worker rates match. |
 
 ### Redis
-Status dot is green when Redis is reachable. Sub-line shows `stream`, `length`
+Status dot is green when Redis is reachable. This panel tracks the ingest stream
+by default (`REDIS_ENRICHED_STREAM`). The sub-line shows `stream`, `length`
 (entries not yet trimmed) and `entries_added` (lifetime total). Per consumer group:
 
 | Column | Meaning |
@@ -33,7 +34,11 @@ Status dot is green when Redis is reachable. Sub-line shows `stream`, `length`
 
 ### Postgres
 Status dot green when reachable. Sub-line shows the schema and count mode
-(`estimate` = fast `pg_stat_user_tables`, `exact` = `SELECT count(*)` via `--exact`).
+(`estimate` = fast `pg_stat_user_tables`, `exact` = `SELECT count(*)` via `--exact`,
+`fallback-exact-alert` = automatic exact-count fallback for the `alert` table when
+its estimate is stale at zero, `fallback-exact` = automatic exact-count fallback
+for all monitored tables when Postgres stats are stale and would otherwise show
+false zeros).
 
 | Column | Meaning |
 |--------|---------|
@@ -49,7 +54,9 @@ Status dot green when reachable. Sub-line shows the schema and count mode
 | **total size** | Total bytes of all cutout files (only with `--disk`, since it walks the tree). |
 
 **Flags:** `--interval N` (refresh seconds), `--once` (single snapshot),
-`--exact` (exact row counts), `--disk` (compute cutout size).
+`--exact` (exact row counts), `--disk` (compute cutout size),
+`--raw-stream NAME` (producer stream, default `rapid:alerts`),
+`--ingest-stream NAME` (worker input stream, default `rapid:alerts:enriched`).
 
 ---
 

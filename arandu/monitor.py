@@ -2,10 +2,10 @@
 """Live monitor / benchmark for the whole arandu alert pipeline.
 
 Refreshes in place and shows:
-  - Redis .... stream length, total entries added, per-group pending & lag
+  - Redis .... ingest-stream length, total entries added, per-group pending & lag
   - Postgres . row counts per arandu table and live insert rate
   - Cutouts .. object directories on disk (and total size with --disk)
-  - Pipeline . rates plus both live Redis backlog and lifetime ingest deficit
+  - Pipeline . raw-producer rates plus ingest backlog and lifetime ingest deficit
 
 Everything is read using the shared config in db.py (.env).
 
@@ -113,13 +113,18 @@ def gather_redis(r, stream):
     return d
 
 
+def _exact_table_count(database, schema, table):
+    cur = database.execute_sql(f'SELECT count(*) FROM {schema}."{table}"')
+    return cur.fetchone()[0]
+
+
 def gather_pg(database, schema, exact):
-    d = {"ok": False, "counts": OrderedDict((t, 0) for t in TABLES)}
+    d = {"ok": False, "counts": OrderedDict((t, 0) for t in TABLES), "mode": "estimate"}
     try:
         if exact:
             for t in TABLES:
-                cur = database.execute_sql(f'SELECT count(*) FROM {schema}."{t}"')
-                d["counts"][t] = cur.fetchone()[0]
+                d["counts"][t] = _exact_table_count(database, schema, t)
+            d["mode"] = "exact"
         else:
             cur = database.execute_sql(
                 "SELECT relname, n_live_tup FROM pg_stat_user_tables "
@@ -129,6 +134,20 @@ def gather_pg(database, schema, exact):
             rows = {row[0]: row[1] for row in cur.fetchall()}
             for t in TABLES:
                 d["counts"][t] = rows.get(t, 0) or 0
+            # The pipeline summary depends on the alert table specifically.
+            # Its stats can lag behind inserts even when other tables have
+            # already been analyzed, so refresh it exactly when the estimate is 0.
+            if d["counts"]["alert"] == 0:
+                d["counts"]["alert"] = _exact_table_count(database, schema, "alert")
+                if d["counts"]["alert"] > 0:
+                    d["mode"] = "fallback-exact-alert"
+            # Fresh tables can report zero in pg_stat_user_tables until ANALYZE runs.
+            # If every monitored table is zero, switch to exact counts rather than
+            # showing a misleading all-zero dashboard.
+            if all(d["counts"][t] == 0 for t in TABLES):
+                for t in TABLES:
+                    d["counts"][t] = _exact_table_count(database, schema, t)
+                d["mode"] = "fallback-exact"
         d["ok"] = True
     except Exception as exc:  # noqa: BLE001
         d["error"] = str(exc)
@@ -161,10 +180,10 @@ def status_dot(ok):
     return Text("● up", style="bold green") if ok else Text("● down", style="bold red")
 
 
-def render(state, rd, pg, ct, cfg, now):
+def render(state, raw_rd, ingest_rd, pg, ct, cfg, now):
     elapsed = max(1e-9, now - state["start"])
 
-    produced = rd.get("entries_added", 0)
+    produced = raw_rd.get("entries_added", 0)
     ingested = pg["counts"].get("alert", 0)
     prod_rate = rate(state, "produced", produced, now)
     ing_rate = rate(state, "ingested", ingested, now)
@@ -174,8 +193,8 @@ def render(state, rd, pg, ct, cfg, now):
     if ing_rate > state["peak_ingest"]:
         state["peak_ingest"] = ing_rate
     avg_ingest = (ingested - state["start_ingested"]) / elapsed
-    pending_total = sum(g.get("pending", 0) for g in rd.get("groups", []))
-    lag_values = [g.get("lag") for g in rd.get("groups", []) if g.get("lag") is not None]
+    pending_total = sum(g.get("pending", 0) for g in ingest_rd.get("groups", []))
+    lag_values = [g.get("lag") for g in ingest_rd.get("groups", []) if g.get("lag") is not None]
     live_lag = max(lag_values) if lag_values else 0
     deficit = max(0, produced - ingested)
 
@@ -201,9 +220,9 @@ def render(state, rd, pg, ct, cfg, now):
     rtab.add_column("consumers", justify="right")
     rtab.add_column("pending", justify="right")
     rtab.add_column("lag", justify="right")
-    if rd["ok"]:
-        if rd["groups"]:
-            for g in rd["groups"]:
+    if ingest_rd["ok"]:
+        if ingest_rd["groups"]:
+            for g in ingest_rd["groups"]:
                 lag = g.get("lag")
                 rtab.add_row(
                     str(g.get("name", "?")),
@@ -214,15 +233,15 @@ def render(state, rd, pg, ct, cfg, now):
         else:
             rtab.add_row("[dim]no consumer groups yet[/]", "", "", "")
         rsub = Text(
-            f"stream={cfg['stream']}   length={human(rd['length'])}   "
-            f"entries_added={human(rd['entries_added'])}",
+            f"stream={cfg['ingest_stream']}   length={human(ingest_rd['length'])}   "
+            f"entries_added={human(ingest_rd['entries_added'])}",
             style="dim",
         )
     else:
-        rsub = Text(rd.get("error", "unavailable"), style="red")
+        rsub = Text(ingest_rd.get("error", "unavailable"), style="red")
     redis_panel = Panel(
         Group(rsub, rtab),
-        title=Text.assemble("Redis  ", status_dot(rd["ok"])),
+        title=Text.assemble("Redis  ", status_dot(ingest_rd["ok"])),
         border_style="cyan",
         box=box.ROUNDED,
     )
@@ -239,7 +258,7 @@ def render(state, rd, pg, ct, cfg, now):
             rt_txt = f"[green]{rt:,.0f}[/]" if rt else "[dim]0[/]"
             ptab.add_row(t, human(c), rt_txt)
         psub = Text(
-            f"schema={cfg['schema']}   mode={'exact' if cfg['exact'] else 'estimate'}",
+            f"schema={cfg['schema']}   mode={pg.get('mode', 'estimate')}",
             style="dim",
         )
     else:
@@ -299,11 +318,17 @@ def main():
     parser.add_argument("--exact", action="store_true", help="Exact count(*) instead of estimate")
     parser.add_argument("--disk", action="store_true", help="Walk cutout dir for total size")
     parser.add_argument("--schema", default=db.SCHEMA)
-    parser.add_argument("--stream", default=db.REDIS_RAW_STREAM)
+    parser.add_argument("--raw-stream", default=db.REDIS_RAW_STREAM)
+    parser.add_argument("--ingest-stream", default=db.REDIS_ENRICHED_STREAM)
     parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)
     args = parser.parse_args()
 
-    cfg = {"schema": args.schema, "stream": args.stream, "exact": args.exact}
+    cfg = {
+        "schema": args.schema,
+        "raw_stream": args.raw_stream,
+        "ingest_stream": args.ingest_stream,
+        "exact": args.exact,
+    }
     console = Console()
 
     r = redis.Redis(**db.REDIS, decode_responses=False)
@@ -313,10 +338,11 @@ def main():
 
     def snapshot():
         now = time.time()
-        rd = gather_redis(r, args.stream)
+        raw_rd = gather_redis(r, args.raw_stream)
+        ingest_rd = gather_redis(r, args.ingest_stream)
         pg = gather_pg(database, args.schema, args.exact)
         ct = gather_cutouts(args.cutout_dir, args.disk)
-        return render(state, rd, pg, ct, cfg, now)
+        return render(state, raw_rd, ingest_rd, pg, ct, cfg, now)
 
     if args.once:
         console.print(snapshot())
