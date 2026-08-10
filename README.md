@@ -15,6 +15,12 @@ THE broker
   # 2. Initialize the arandu schema, q3c extension, tables and indexes
   python3 -m arandu.models
 
+  # Optional: manage q3c indexes separately with online-safe DDL
+  python3 scripts/manage_q3c_indexes.py status
+  python3 scripts/manage_q3c_indexes.py create
+  python3 scripts/manage_q3c_indexes.py reindex
+  python3 scripts/manage_q3c_indexes.py analyze
+
   # 3. Start Redis + nginx
   docker compose up -d redis nginx
 
@@ -51,3 +57,24 @@ Scale enrichers horizontally:
 
 Run the monitor attached to your terminal:
   docker compose run --rm monitor
+
+
+# q3c index operations
+
+For production tables that keep receiving inserts, prefer the standalone
+maintenance script instead of relying on schema bootstrap:
+
+- `python3 scripts/manage_q3c_indexes.py create`
+  Creates missing q3c indexes with `CREATE INDEX CONCURRENTLY`, so writes can keep flowing.
+- `python3 scripts/manage_q3c_indexes.py reindex`
+  Rebuilds existing q3c indexes with `REINDEX INDEX CONCURRENTLY` when you want to compact bloat.
+- `python3 scripts/manage_q3c_indexes.py analyze`
+  Refreshes planner statistics after heavy ingest or after a new index build.
+- `python3 scripts/manage_q3c_indexes.py --with-forced-source create`
+  Also manages the optional q3c index on `dia_forced_source` if you run cone searches there too.
+
+Operational rule of thumb:
+
+- Keep `dia_source` and `dia_object` indexed by default.
+- Add `dia_forced_source` only if you actually query it spatially, because every extra index adds insert overhead.
+- Let autovacuum handle routine cleanup, and schedule `reindex` only when index bloat becomes visible or query latency drifts.
