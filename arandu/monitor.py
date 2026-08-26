@@ -31,14 +31,16 @@ from rich.table import Table
 from rich.text import Text
 
 from arandu import db
+from arandu import metrics
 
 TABLES = [
     "dia_object",
     "dia_source",
     "dia_forced_source",
-    "ss_source",
     "mpc_orbits",
     "alert",
+    "ss_source",
+    "enrichment",
 ]
 
 
@@ -173,6 +175,17 @@ def gather_cutouts(cutout_dir, with_size):
     return d
 
 
+def gather_metrics(r):
+    try:
+        return {
+            "ok": True,
+            "enricher": metrics.load_hash(r, metrics.ENRICHER_METRICS_KEY),
+            "worker": metrics.load_hash(r, metrics.INGEST_METRICS_KEY),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "enricher": {}, "worker": {}}
+
+
 # --------------------------------------------------------------------------- #
 # Rendering
 # --------------------------------------------------------------------------- #
@@ -180,7 +193,7 @@ def status_dot(ok):
     return Text("● up", style="bold green") if ok else Text("● down", style="bold red")
 
 
-def render(state, raw_rd, ingest_rd, pg, ct, cfg, now):
+def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
     elapsed = max(1e-9, now - state["start"])
 
     produced = raw_rd.get("entries_added", 0)
@@ -288,6 +301,57 @@ def render(state, raw_rd, ingest_rd, pg, ct, cfg, now):
         box=box.ROUNDED,
     )
 
+    mtab = Table(box=box.SIMPLE, expand=True)
+    mtab.add_column("component", style="cyan")
+    mtab.add_column("seen", justify="right")
+    mtab.add_column("acked", justify="right")
+    mtab.add_column("failed", justify="right")
+    mtab.add_column("detail", justify="right")
+    if metric_data["ok"]:
+        for name, data in (("enricher", metric_data["enricher"]), ("worker", metric_data["worker"])):
+            failed = (
+                int(data.get("decode_failed", 0))
+                + int(data.get("plugin_failed", 0))
+                + int(data.get("publish_failed", 0))
+                + int(data.get("message_failed", 0))
+                + int(data.get("batch_insert_failed", 0))
+                + int(data.get("message_insert_failed", 0))
+            )
+            detail = []
+            if data.get("decode_failed"):
+                detail.append(f"decode={data['decode_failed']}")
+            if data.get("plugin_failed"):
+                detail.append(f"plugin={data['plugin_failed']}")
+            if data.get("publish_failed"):
+                detail.append(f"publish={data['publish_failed']}")
+            if data.get("batch_insert_failed"):
+                detail.append(f"batch={data['batch_insert_failed']}")
+            if data.get("message_insert_failed"):
+                detail.append(f"row={data['message_insert_failed']}")
+            if data.get("message_failed"):
+                detail.append(f"other={data['message_failed']}")
+            mtab.add_row(
+                name,
+                human(int(data.get("messages_seen", 0))),
+                human(int(data.get("acked_messages", 0))),
+                human(failed),
+                ", ".join(detail) if detail else "-",
+            )
+        msub = Text(
+            "redis hashes: "
+            f"{metrics.ENRICHER_METRICS_KEY}, {metrics.INGEST_METRICS_KEY}",
+            style="dim",
+        )
+    else:
+        mtab.add_row("[red]metrics unavailable[/]", "", "", "", "")
+        msub = Text(metric_data.get("error", "unavailable"), style="red")
+    metrics_panel = Panel(
+        Group(msub, mtab),
+        title=Text.assemble("Metrics  ", status_dot(metric_data["ok"])),
+        border_style="blue",
+        box=box.ROUNDED,
+    )
+
     header = Panel(
         Text.assemble(
             ("arandu ", "bold white"),
@@ -306,7 +370,8 @@ def render(state, raw_rd, ingest_rd, pg, ct, cfg, now):
         Panel(pipe, title="Pipeline", border_style="green", box=box.ROUNDED),
         redis_panel,
     )
-    body.add_row(pg_panel, cut_panel)
+    body.add_row(pg_panel, metrics_panel)
+    body.add_row(cut_panel, Panel(Text(""), border_style="white", box=box.ROUNDED))
     return Group(header, body)
 
 
@@ -342,7 +407,8 @@ def main():
         ingest_rd = gather_redis(r, args.ingest_stream)
         pg = gather_pg(database, args.schema, args.exact)
         ct = gather_cutouts(args.cutout_dir, args.disk)
-        return render(state, raw_rd, ingest_rd, pg, ct, cfg, now)
+        metric_data = gather_metrics(r)
+        return render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now)
 
     if args.once:
         console.print(snapshot())

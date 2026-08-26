@@ -27,6 +27,7 @@ import redis
 
 from arandu import db
 from arandu.enrichment import EnrichmentContext, VALID_HISTORY_MODES
+from arandu import metrics
 
 STOP = False
 
@@ -75,40 +76,57 @@ def encode_avro(schema, alert):
     return buf.getvalue()
 
 
-def enrich_message(client, schema_cache, enrich_alert, context, args, msg_id, fields):
-    schema_key = fields[b"schema_key"].decode()
-    writer_schema = get_writer_schema(client, schema_cache, schema_key)
-    alert = fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
-    enriched = call_plugin(enrich_alert, alert, context)
-    if enriched is None:
-        raise RuntimeError("enrich_alert returned None")
-
-    payload = encode_avro(writer_schema, enriched)
-    client.xadd(
-        args.output_stream,
-        {
-            b"schema": fields.get(b"schema", b"rapid.v01_00.alert"),
-            b"schema_key": schema_key.encode("utf-8"),
-            b"diaSourceId": str(enriched["diaSourceId"]).encode("utf-8"),
-            b"created_utc": fields.get(
-                b"created_utc",
-                datetime.now(timezone.utc).isoformat().encode("utf-8"),
-            ),
-            b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
-            b"enriched_by": args.consumer.encode("utf-8"),
-            b"source_msg_id": msg_id if isinstance(msg_id, bytes) else str(msg_id).encode("utf-8"),
-            b"payload": payload,
-        },
-    )
-
-
 def drain(client, schema_cache, enrich_alert, context, args, messages):
     ack_ids = []
+    metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_seen", len(messages))
     for msg_id, fields in messages:
         try:
-            enrich_message(client, schema_cache, enrich_alert, context, args, msg_id, fields)
-            ack_ids.append(msg_id)
+            schema_key = fields[b"schema_key"].decode()
+            writer_schema = get_writer_schema(client, schema_cache, schema_key)
+            alert = fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_decoded")
         except Exception as exc:  # noqa: BLE001
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "decode_failed")
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
+            print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
+            continue
+
+        try:
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls")
+            enriched = call_plugin(enrich_alert, alert, context)
+            if enriched is None:
+                raise RuntimeError("enrich_alert returned None")
+        except Exception as exc:  # noqa: BLE001
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_failed")
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
+            print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
+            continue
+
+        try:
+            payload = encode_avro(writer_schema, enriched)
+            client.xadd(
+                args.output_stream,
+                {
+                    b"schema": fields.get(b"schema", b"rapid.v01_00.alert"),
+                    b"schema_key": schema_key.encode("utf-8"),
+                    b"diaSourceId": str(enriched["diaSourceId"]).encode("utf-8"),
+                    b"created_utc": fields.get(
+                        b"created_utc",
+                        datetime.now(timezone.utc).isoformat().encode("utf-8"),
+                    ),
+                    b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
+                    b"enriched_by": args.consumer.encode("utf-8"),
+                    b"source_msg_id": (
+                        msg_id if isinstance(msg_id, bytes) else str(msg_id).encode("utf-8")
+                    ),
+                    b"payload": payload,
+                },
+            )
+            ack_ids.append(msg_id)
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "published_messages")
+        except Exception as exc:  # noqa: BLE001
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "publish_failed")
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
             print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
     return ack_ids
 
@@ -158,6 +176,13 @@ def main():
     enrich_alert = load_plugin(args.plugin)
     client = redis.Redis(**db.REDIS, decode_responses=False)
     client.ping()
+    metrics.set_runtime(
+        client,
+        metrics.ENRICHER_METRICS_KEY,
+        consumer=args.consumer,
+        stream=args.input_stream,
+        group=args.group,
+    )
     context = EnrichmentContext(
         history_limit=args.history_limit,
         allow_db_history=not args.disable_db_history,
@@ -198,6 +223,7 @@ def main():
             if ack_ids:
                 client.xack(args.input_stream, args.group, *ack_ids)
                 total += len(ack_ids)
+                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "acked_messages", len(ack_ids))
         cursor = claimed_cursor
         if cursor in (b"0-0", "0-0"):
             break
@@ -217,6 +243,7 @@ def main():
             if ack_ids:
                 client.xack(args.input_stream, args.group, *ack_ids)
                 total += len(ack_ids)
+                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "acked_messages", len(ack_ids))
                 print(f"acked={len(ack_ids)} total={total}", flush=True)
 
     if not db.database.is_closed():

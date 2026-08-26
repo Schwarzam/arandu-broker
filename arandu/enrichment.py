@@ -1,11 +1,33 @@
 """Helpers for enrichment plugins."""
 
+import re
+
 from peewee import fn
 
 from arandu import db
 from arandu import models as m
 
 VALID_HISTORY_MODES = {"payload", "db", "both"}
+SPECIAL_DB_TO_AVRO = {
+    "dia_object": "diaObjectId",
+    "dia_source": "diaSourceId",
+    "ascending_node": "Omega",
+    "argument_of_periapsis": "omega",
+    "mean_anomaly": "M",
+    "absolute_magnitude": "H",
+    "slope_parameter": "G",
+}
+
+
+def snake_to_camel(name):
+    mapped = SPECIAL_DB_TO_AVRO.get(name)
+    if mapped is not None:
+        return mapped
+    return re.sub(r"_([a-z0-9])", lambda m: m.group(1).upper(), name)
+
+
+def to_avro_row(row):
+    return {snake_to_camel(key): value for key, value in row.items()}
 
 
 class EnrichmentContext:
@@ -33,24 +55,30 @@ class EnrichmentContext:
         if not self.allow_db_history:
             raise RuntimeError("DB history access is disabled")
         self._ensure_db()
-        return (
+        row = (
             m.Alert.select()
-            .where(m.Alert.diaSourceId == dia_source_id)
+            .where(m.Alert.dia_source == dia_source_id)
             .dicts()
             .first()
         )
+        if row is None:
+            return None
+        return to_avro_row(row)
 
     def get_dia_source(self, dia_source_id):
         """Return one dia_source row by ID, or None if missing."""
         if not self.allow_db_history:
             raise RuntimeError("DB history access is disabled")
         self._ensure_db()
-        return (
+        row = (
             m.DiaSource.select()
-            .where(m.DiaSource.diaSourceId == dia_source_id)
+            .where(m.DiaSource.dia_source_id == dia_source_id)
             .dicts()
             .first()
         )
+        if row is None:
+            return None
+        return to_avro_row(row)
 
     def get_object_history(
         self,
@@ -72,14 +100,18 @@ class EnrichmentContext:
 
         self._ensure_db()
         row_limit = self.history_limit if limit is None else limit
-        query = m.DiaSource.select().where(m.DiaSource.diaObjectId == dia_object_id)
+        query = m.DiaSource.select().where(m.DiaSource.dia_object == dia_object_id)
         if before_mjd is not None:
-            query = query.where(m.DiaSource.midpointMjdTai < before_mjd)
-        order = m.DiaSource.midpointMjdTai.desc() if newest_first else m.DiaSource.midpointMjdTai.asc()
+            query = query.where(m.DiaSource.midpoint_mjd_tai < before_mjd)
+        order = (
+            m.DiaSource.midpoint_mjd_tai.desc()
+            if newest_first
+            else m.DiaSource.midpoint_mjd_tai.asc()
+        )
         query = query.order_by(order)
         if row_limit and row_limit > 0:
             query = query.limit(row_limit)
-        return list(query.dicts())
+        return [to_avro_row(row) for row in query.dicts()]
 
     def count_object_history(self, dia_object_id, *, before_mjd=None):
         """Return the number of dia_source rows for one diaObjectId."""
@@ -89,11 +121,11 @@ class EnrichmentContext:
             return 0
 
         self._ensure_db()
-        query = m.DiaSource.select(fn.COUNT(m.DiaSource.diaSourceId)).where(
-            m.DiaSource.diaObjectId == dia_object_id
+        query = m.DiaSource.select(fn.COUNT(m.DiaSource.dia_source_id)).where(
+            m.DiaSource.dia_object == dia_object_id
         )
         if before_mjd is not None:
-            query = query.where(m.DiaSource.midpointMjdTai < before_mjd)
+            query = query.where(m.DiaSource.midpoint_mjd_tai < before_mjd)
         return query.scalar() or 0
 
     def get_selected_history(self, alert, *, limit=None, newest_first=True):

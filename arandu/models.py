@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Peewee models for the arandu broker (RAPID v01.00 alerts).
 
-Field/attribute names match the Avro field names exactly, so the worker can
-insert decoded records straight into a model with ``Model.insert(record_dict)``.
+Database columns use lowercase snake_case names. The worker normalizes Avro
+payload keys before inserting into these models.
 
 Running this file creates the schema, the q3c extension, all tables and the
 q3c spatial indexes:
@@ -17,6 +17,7 @@ from peewee import (
     DateTimeField,
     DoubleField,
     FloatField,
+    ForeignKeyField,
     IntegerField,
     Model,
     SQL,
@@ -36,77 +37,86 @@ class BaseModel(Model):
 
 
 class DiaObject(BaseModel):
-    diaObjectId = BigIntegerField(primary_key=True)
+    dia_object_id = BigIntegerField(primary_key=True)
     ra = DoubleField()
     dec = DoubleField()
-    raErr = FloatField(null=True)
-    decErr = FloatField(null=True)
-    nDiaSources = IntegerField(null=True)
-    firstDiaSourceMjdTai = DoubleField(null=True)
-    lastDiaSourceMjdTai = DoubleField(null=True)
-    validityStartMjdTai = DoubleField(null=True)
+    ra_err = FloatField(null=True)
+    dec_err = FloatField(null=True)
+    n_dia_sources = IntegerField(null=True)
+    first_dia_source_mjd_tai = DoubleField(null=True)
+    last_dia_source_mjd_tai = DoubleField(null=True)
+    validity_start_mjd_tai = DoubleField(null=True)
 
     class Meta:
         table_name = "dia_object"
 
 
 for _band in ROMAN_FILTERS:
-    DiaObject._meta.add_field(f"{_band}PsfFluxMean", FloatField(null=True))
-    DiaObject._meta.add_field(f"{_band}PsfFluxSigma", FloatField(null=True))
-    DiaObject._meta.add_field(f"{_band}PsfFluxNdata", IntegerField(null=True))
-    DiaObject._meta.add_field(f"{_band}PsfFluxMin", FloatField(null=True))
-    DiaObject._meta.add_field(f"{_band}PsfFluxMax", FloatField(null=True))
+    _prefix = _band.lower()
+    DiaObject._meta.add_field(f"{_prefix}_psf_flux_mean", FloatField(null=True))
+    DiaObject._meta.add_field(f"{_prefix}_psf_flux_sigma", FloatField(null=True))
+    DiaObject._meta.add_field(f"{_prefix}_psf_flux_ndata", IntegerField(null=True))
+    DiaObject._meta.add_field(f"{_prefix}_psf_flux_min", FloatField(null=True))
+    DiaObject._meta.add_field(f"{_prefix}_psf_flux_max", FloatField(null=True))
 
 
 class DiaSource(BaseModel):
-    diaSourceId = BigIntegerField(primary_key=True)
+    dia_source_id = BigIntegerField(primary_key=True)
     visit = BigIntegerField(null=True)
     detector = IntegerField(null=True)
-    diaObjectId = BigIntegerField(null=True, index=True)
-    ssObjectId = BigIntegerField(null=True)
-    parentDiaSourceId = BigIntegerField(null=True)
-    midpointMjdTai = DoubleField(null=True, index=True)
+    dia_object = ForeignKeyField(
+        DiaObject,
+        field=DiaObject.dia_object_id,
+        column_name="dia_object_id",
+        null=True,
+        backref="dia_sources",
+        on_delete="SET NULL",
+        index=True,
+    )
+    ss_object_id = BigIntegerField(null=True)
+    parent_dia_source_id = BigIntegerField(null=True)
+    midpoint_mjd_tai = DoubleField(null=True, index=True)
     ra = DoubleField()
     dec = DoubleField()
-    raErr = FloatField(null=True)
-    decErr = FloatField(null=True)
+    ra_err = FloatField(null=True)
+    dec_err = FloatField(null=True)
     x = FloatField(null=True)
     y = FloatField(null=True)
-    xErr = FloatField(null=True)
-    yErr = FloatField(null=True)
+    x_err = FloatField(null=True)
+    y_err = FloatField(null=True)
     band = TextField(null=True)
-    psfFlux = FloatField(null=True)
-    psfFluxErr = FloatField(null=True)
+    psf_flux = FloatField(null=True)
+    psf_flux_err = FloatField(null=True)
     snr = FloatField(null=True)
     extendedness = FloatField(null=True)
     reliability = FloatField(null=True)
     flags = BigIntegerField(null=True)
-    apFlux = FloatField(null=True)
-    apFluxErr = FloatField(null=True)
-    trailFlux = FloatField(null=True)
-    trailFluxErr = FloatField(null=True)
-    trailLength = FloatField(null=True)
-    trailAngle = FloatField(null=True)
-    scienceFlux = FloatField(null=True)
-    scienceFluxErr = FloatField(null=True)
-    templateFlux = FloatField(null=True)
-    templateFluxErr = FloatField(null=True)
-    dipoleMeanFlux = FloatField(null=True)
-    dipoleFluxErr = FloatField(null=True)
-    dipoleLength = FloatField(null=True)
-    dipoleAngle = FloatField(null=True)
+    ap_flux = FloatField(null=True)
+    ap_flux_err = FloatField(null=True)
+    trail_flux = FloatField(null=True)
+    trail_flux_err = FloatField(null=True)
+    trail_length = FloatField(null=True)
+    trail_angle = FloatField(null=True)
+    science_flux = FloatField(null=True)
+    science_flux_err = FloatField(null=True)
+    template_flux = FloatField(null=True)
+    template_flux_err = FloatField(null=True)
+    dipole_mean_flux = FloatField(null=True)
+    dipole_flux_err = FloatField(null=True)
+    dipole_length = FloatField(null=True)
+    dipole_angle = FloatField(null=True)
     ixx = FloatField(null=True)
     iyy = FloatField(null=True)
     ixy = FloatField(null=True)
-    ixxErr = FloatField(null=True)
-    iyyErr = FloatField(null=True)
-    ixyErr = FloatField(null=True)
-    pixelFlags_saturated = BooleanField(null=True)
-    pixelFlags_bad = BooleanField(null=True)
-    pixelFlags_edge = BooleanField(null=True)
-    pixelFlags_cr = BooleanField(null=True)
-    timeProcessedMjdTai = DoubleField(null=True)
-    timeWithdrawnMjdTai = DoubleField(null=True)
+    ixx_err = FloatField(null=True)
+    iyy_err = FloatField(null=True)
+    ixy_err = FloatField(null=True)
+    pixel_flags_saturated = BooleanField(null=True)
+    pixel_flags_bad = BooleanField(null=True)
+    pixel_flags_edge = BooleanField(null=True)
+    pixel_flags_cr = BooleanField(null=True)
+    time_processed_mjd_tai = DoubleField(null=True)
+    time_withdrawn_mjd_tai = DoubleField(null=True)
     sca = IntegerField(null=True)
     field = IntegerField(null=True)
     hp6 = IntegerField(null=True)
@@ -128,38 +138,31 @@ class DiaSource(BaseModel):
 
 
 class DiaForcedSource(BaseModel):
-    diaForcedSourceId = BigIntegerField(primary_key=True)
-    diaObjectId = BigIntegerField(null=True, index=True)
+    dia_forced_source_id = BigIntegerField(primary_key=True)
+    dia_object = ForeignKeyField(
+        DiaObject,
+        field=DiaObject.dia_object_id,
+        column_name="dia_object_id",
+        null=True,
+        backref="dia_forced_sources",
+        on_delete="SET NULL",
+        index=True,
+    )
     visit = BigIntegerField(null=True)
     detector = IntegerField(null=True)
     ra = DoubleField()
     dec = DoubleField()
     band = TextField(null=True)
-    psfFlux = FloatField(null=True)
-    psfFluxErr = FloatField(null=True)
-    scienceFlux = FloatField(null=True)
-    scienceFluxErr = FloatField(null=True)
-    midpointMjdTai = DoubleField(null=True)
-    timeProcessedMjdTai = DoubleField(null=True)
-    timeWithdrawnMjdTai = DoubleField(null=True)
+    psf_flux = FloatField(null=True)
+    psf_flux_err = FloatField(null=True)
+    science_flux = FloatField(null=True)
+    science_flux_err = FloatField(null=True)
+    midpoint_mjd_tai = DoubleField(null=True)
+    time_processed_mjd_tai = DoubleField(null=True)
+    time_withdrawn_mjd_tai = DoubleField(null=True)
 
     class Meta:
         table_name = "dia_forced_source"
-
-
-class SsSource(BaseModel):
-    ssSourceId = BigIntegerField(primary_key=True)
-    diaSourceId = BigIntegerField(null=True, index=True)
-    ssObjectId = BigIntegerField(null=True)
-    heliocentricX = DoubleField(null=True)
-    heliocentricY = DoubleField(null=True)
-    heliocentricZ = DoubleField(null=True)
-    phaseAngle = FloatField(null=True)
-    heliocentricDist = FloatField(null=True)
-    topocentricDist = FloatField(null=True)
-
-    class Meta:
-        table_name = "ss_source"
 
 
 class McpOrbits(BaseModel):
@@ -167,31 +170,81 @@ class McpOrbits(BaseModel):
     a = DoubleField(null=True)
     e = DoubleField(null=True)
     incl = DoubleField(null=True)
-    Omega = DoubleField(null=True)
-    omega = DoubleField(null=True)
-    M = DoubleField(null=True)
+    ascending_node = DoubleField(null=True)
+    argument_of_periapsis = DoubleField(null=True)
+    mean_anomaly = DoubleField(null=True)
     epoch = DoubleField(null=True)
-    H = FloatField(null=True)
-    G = FloatField(null=True)
+    absolute_magnitude = FloatField(null=True)
+    slope_parameter = FloatField(null=True)
 
     class Meta:
         table_name = "mpc_orbits"
 
 
 class Alert(BaseModel):
-    diaSourceId = BigIntegerField(primary_key=True)
+    dia_source = ForeignKeyField(
+        DiaSource,
+        field=DiaSource.dia_source_id,
+        column_name="dia_source_id",
+        primary_key=True,
+        backref="alert",
+        on_delete="CASCADE",
+    )
     observation_reason = TextField(null=True)
     target_name = TextField(null=True)
-    cutoutDifference = TextField(null=True)
-    cutoutScience = TextField(null=True)
-    cutoutTemplate = TextField(null=True)
+    cutout_difference = TextField(null=True)
+    cutout_science = TextField(null=True)
+    cutout_template = TextField(null=True)
     ingested_at = DateTimeField(constraints=[SQL("DEFAULT now()")], index=True)
 
     class Meta:
         table_name = "alert"
 
 
-ALL_MODELS = [DiaObject, DiaSource, DiaForcedSource, SsSource, McpOrbits, Alert]
+class SsSource(BaseModel):
+    ss_source_id = BigIntegerField(primary_key=True)
+    dia_source = ForeignKeyField(
+        Alert,
+        field=Alert.dia_source,
+        column_name="dia_source_id",
+        null=True,
+        backref="ss_sources",
+        on_delete="CASCADE",
+        index=True,
+    )
+    ss_object_id = BigIntegerField(null=True)
+    heliocentric_x = DoubleField(null=True)
+    heliocentric_y = DoubleField(null=True)
+    heliocentric_z = DoubleField(null=True)
+    phase_angle = FloatField(null=True)
+    heliocentric_dist = FloatField(null=True)
+    topocentric_dist = FloatField(null=True)
+
+    class Meta:
+        table_name = "ss_source"
+
+
+class Enrichment(BaseModel):
+    dia_source = ForeignKeyField(
+        Alert,
+        field=Alert.dia_source,
+        column_name="dia_source_id",
+        primary_key=True,
+        backref="enrichment",
+        on_delete="CASCADE",
+    )
+    observation_reason = TextField(null=True)
+    target_name = TextField(null=True)
+    reliability = FloatField(null=True)
+    enriched_at = DateTimeField(null=True)
+    enriched_by = TextField(null=True)
+    source_msg_id = TextField(null=True)
+
+    class Meta:
+        table_name = "enrichment"
+
+
+ALL_MODELS = [DiaObject, DiaSource, DiaForcedSource, McpOrbits, Alert, SsSource, Enrichment]
 
 
 def create_all():
@@ -202,11 +255,11 @@ def create_all():
     db.database.create_tables(ALL_MODELS)
     db.database.execute_sql(
         f'CREATE INDEX IF NOT EXISTS dia_source_q3c_idx '
-        f'ON {schema}.dia_source (q3c_ang2ipix("ra", "dec"))'
+        f"ON {schema}.dia_source (q3c_ang2ipix(ra, dec))"
     )
     db.database.execute_sql(
         f'CREATE INDEX IF NOT EXISTS dia_object_q3c_idx '
-        f'ON {schema}.dia_object (q3c_ang2ipix("ra", "dec"))'
+        f"ON {schema}.dia_object (q3c_ang2ipix(ra, dec))"
     )
 
 

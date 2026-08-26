@@ -62,7 +62,6 @@ Scale workers horizontally:
 Run the monitor attached to your terminal:
   docker compose run --rm monitor
 
-
 # q3c index operations
 
 For production tables that keep receiving inserts, prefer the standalone

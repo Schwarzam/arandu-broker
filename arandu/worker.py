@@ -24,15 +24,18 @@ import argparse
 import io
 import json
 import os
+import re
 import signal
 import socket
 import sys
 from collections import defaultdict
+from datetime import datetime
 
 import fastavro
 import redis
 
 from arandu import db
+from arandu import metrics
 from arandu import models as m
 
 STOP = False
@@ -79,10 +82,48 @@ def upsert_many(model, rows, chunk_size=200):
 
 
 CUTOUTS = (
-    ("cutoutDifference", "difference"),
-    ("cutoutScience", "science"),
-    ("cutoutTemplate", "template"),
+    ("cutoutDifference", "cutout_difference", "difference"),
+    ("cutoutScience", "cutout_science", "science"),
+    ("cutoutTemplate", "cutout_template", "template"),
 )
+
+SPECIAL_FIELD_MAP = {
+    "Omega": "ascending_node",
+    "omega": "argument_of_periapsis",
+    "M": "mean_anomaly",
+    "H": "absolute_magnitude",
+    "G": "slope_parameter",
+}
+
+
+def camel_to_snake(name):
+    mapped = SPECIAL_FIELD_MAP.get(name)
+    if mapped is not None:
+        return mapped
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def normalize_record(model, record):
+    normalized = {}
+    field_names = set(model._meta.fields.keys())
+    for key, value in record.items():
+        normalized_key = camel_to_snake(key)
+        if normalized_key not in field_names and normalized_key.endswith("_id"):
+            fk_field_name = normalized_key[:-3]
+            if fk_field_name in field_names:
+                normalized_key = fk_field_name
+        normalized[normalized_key] = value
+    return normalized
+
+
+def parse_optional_timestamp(value):
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value)
 
 
 def save_cutout(root, base_url, dia_id, kind, data):
@@ -103,41 +144,54 @@ def save_cutout(root, base_url, dia_id, kind, data):
 def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
     """Convert one decoded alert into per-table rows ready for insertion."""
     rows = defaultdict(list)
+    enrichment_metadata = alert.pop("_enrichment_metadata", None) or {}
 
     obj = alert.get("diaObject")
     if obj is not None:
-        rows[m.DiaObject].append(obj)
+        rows[m.DiaObject].append(normalize_record(m.DiaObject, obj))
 
-    rows[m.DiaSource].append(alert["diaSource"])
+    current_dia_source = normalize_record(m.DiaSource, alert["diaSource"])
+    rows[m.DiaSource].append(current_dia_source)
 
     for prev in alert.get("prvDiaSources") or []:
-        rows[m.DiaSource].append(prev)
+        rows[m.DiaSource].append(normalize_record(m.DiaSource, prev))
 
     for fs in alert.get("prvDiaForcedSources") or []:
-        rows[m.DiaForcedSource].append(fs)
+        rows[m.DiaForcedSource].append(normalize_record(m.DiaForcedSource, fs))
 
     ss = alert.get("ssSource")
     if ss is not None:
-        rows[m.SsSource].append(ss)
+        rows[m.SsSource].append(normalize_record(m.SsSource, ss))
 
     orb = alert.get("mpc_orbits")
     if orb is not None:
-        rows[m.McpOrbits].append(orb)
+        rows[m.McpOrbits].append(normalize_record(m.McpOrbits, orb))
 
     dia_id = alert["diaSourceId"]
     alert_row = {
-        "diaSourceId": dia_id,
+        "dia_source": dia_id,
         "observation_reason": alert.get("observation_reason"),
         "target_name": alert.get("target_name"),
     }
-    for field, kind in CUTOUTS:
+    for payload_field, column_field, kind in CUTOUTS:
         if save_cutouts:
-            alert_row[field] = save_cutout(
-                cutout_dir, cutout_base_url, dia_id, kind, alert.get(field)
+            alert_row[column_field] = save_cutout(
+                cutout_dir, cutout_base_url, dia_id, kind, alert.get(payload_field)
             )
         else:
-            alert_row[field] = None
+            alert_row[column_field] = None
     rows[m.Alert].append(alert_row)
+    rows[m.Enrichment].append(
+        {
+            "dia_source": dia_id,
+            "observation_reason": alert.get("observation_reason"),
+            "target_name": alert.get("target_name"),
+            "reliability": alert.get("diaSource", {}).get("reliability"),
+            "enriched_at": enrichment_metadata.get("enriched_at"),
+            "enriched_by": enrichment_metadata.get("enriched_by"),
+            "source_msg_id": enrichment_metadata.get("source_msg_id"),
+        }
+    )
     return rows
 
 
@@ -154,9 +208,10 @@ def ingest_batch(alerts, save_cutouts, cutout_dir, cutout_base_url):
             m.DiaObject,
             m.DiaSource,
             m.DiaForcedSource,
-            m.SsSource,
             m.McpOrbits,
             m.Alert,
+            m.SsSource,
+            m.Enrichment,
         ):
             upsert_many(model, batched_rows.get(model, ()))
 
@@ -179,17 +234,31 @@ def get_writer_schema(r, cache, schema_key):
 def decode_message(r, schema_cache, fields):
     schema_key = fields[b"schema_key"].decode()
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
-    return fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
+    return {
+        "alert": fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema),
+        "metadata": {
+            "enriched_at": parse_optional_timestamp(fields.get(b"enriched_utc")),
+            "enriched_by": (
+                fields.get(b"enriched_by", b"").decode("utf-8") or None
+            ),
+            "source_msg_id": (
+                fields.get(b"source_msg_id", b"").decode("utf-8") or None
+            ),
+        },
+    }
 
 
 def drain(r, schema_cache, args, messages):
     """Decode + insert a batch of (msg_id, fields); return ids to ACK."""
     decoded = []
     ack_ids = []
+    metrics.incr(r, metrics.INGEST_METRICS_KEY, "messages_seen", len(messages))
     for msg_id, fields in messages:
         try:
             decoded.append((msg_id, decode_message(r, schema_cache, fields)))
+            metrics.incr(r, metrics.INGEST_METRICS_KEY, "messages_decoded")
         except Exception as exc:  # noqa: BLE001 - keep worker alive, leave msg pending
+            metrics.incr(r, metrics.INGEST_METRICS_KEY, "decode_failed")
             print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
 
     if not decoded:
@@ -197,28 +266,32 @@ def drain(r, schema_cache, args, messages):
 
     try:
         ingest_batch(
-            [alert for _, alert in decoded],
+            [payload["alert"] | {"_enrichment_metadata": payload["metadata"]} for _, payload in decoded],
             args.save_cutouts,
             args.cutout_dir,
             args.cutout_base_url,
         )
         ack_ids.extend(msg_id for msg_id, _ in decoded)
+        metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages", len(ack_ids))
     except Exception as exc:  # noqa: BLE001 - isolate bad rows without dropping the batch
+        metrics.incr(r, metrics.INGEST_METRICS_KEY, "batch_insert_failed")
         print(
             f"ERROR batch insert ({len(decoded)} alerts): {exc}; falling back to per-alert inserts",
             file=sys.stderr,
             flush=True,
         )
-        for msg_id, alert in decoded:
+        for msg_id, payload in decoded:
             try:
                 ingest_alert(
-                    alert,
+                    payload["alert"] | {"_enrichment_metadata": payload["metadata"]},
                     args.save_cutouts,
                     args.cutout_dir,
                     args.cutout_base_url,
                 )
                 ack_ids.append(msg_id)
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages")
             except Exception as single_exc:  # noqa: BLE001 - keep worker alive, leave msg pending
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "message_insert_failed")
                 print(f"ERROR msg {msg_id!r}: {single_exc}", file=sys.stderr, flush=True)
     return ack_ids
 
@@ -250,6 +323,13 @@ def main():
 
     r = redis.Redis(**db.REDIS, decode_responses=False)
     r.ping()
+    metrics.set_runtime(
+        r,
+        metrics.INGEST_METRICS_KEY,
+        consumer=args.consumer,
+        stream=args.stream,
+        group=args.group,
+    )
 
     # Create the consumer group (idempotent).
     try:
@@ -281,6 +361,7 @@ def main():
             if ack_ids:
                 r.xack(args.stream, args.group, *ack_ids)
                 total += len(ack_ids)
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "acked_messages", len(ack_ids))
         cursor = claimed_cursor
         if cursor in (b"0-0", "0-0"):
             break
@@ -299,6 +380,7 @@ def main():
             if ack_ids:
                 r.xack(args.stream, args.group, *ack_ids)
                 total += len(ack_ids)
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "acked_messages", len(ack_ids))
                 print(f"acked={len(ack_ids)} total={total}", flush=True)
 
     db.database.close()

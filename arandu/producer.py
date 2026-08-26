@@ -10,6 +10,7 @@ Run:
     python3 -m arandu.producer --rate 20
     python3 -m arandu.producer --rate 1 --stream rapid:alerts
     python3 -m arandu.producer --rate 50 --max-alerts 10000
+    python3 -m arandu.producer --rate 5                  # auto-resume diaSourceId
 """
 
 import argparse
@@ -44,6 +45,7 @@ SCHEMA_FILES = [
 ROMAN_FILTERS = ["F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"]
 
 STOP = False
+DEFAULT_START_ID = 9503000001
 
 
 def handle_stop(signum, frame):
@@ -53,6 +55,32 @@ def handle_stop(signum, frame):
 
 signal.signal(signal.SIGINT, handle_stop)
 signal.signal(signal.SIGTERM, handle_stop)
+
+
+def _field_get(fields, key):
+    if key in fields:
+        return fields[key]
+    return fields.get(key.encode("utf-8"))
+
+
+def resolve_start_id(client, stream, requested_start_id):
+    """Pick the first diaSourceId for this run.
+
+    Explicit --start-id wins. Otherwise, resume after the newest diaSourceId
+    already present in the target stream, falling back to the historical seed
+    when the stream is empty.
+    """
+    if requested_start_id is not None:
+        return requested_start_id, "cli"
+
+    latest = client.xrevrange(stream, count=1)
+    if latest:
+        _msg_id, fields = latest[0]
+        raw_dia_source_id = _field_get(fields, "diaSourceId")
+        if raw_dia_source_id is not None:
+            return int(raw_dia_source_id) + 1, "stream"
+
+    return DEFAULT_START_ID, "default"
 
 
 def nullable(t):
@@ -478,7 +506,12 @@ def main():
     parser.add_argument("--redis-db", type=int, default=db.REDIS["db"])
     parser.add_argument("--stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--max-alerts", type=int, default=0, help="0 means run forever")
-    parser.add_argument("--start-id", type=int, default=9503000001)
+    parser.add_argument(
+        "--start-id",
+        type=int,
+        default=None,
+        help="First diaSourceId to emit; defaults to resuming after the stream's latest diaSourceId",
+    )
     parser.add_argument("--no-history", action="store_true")
     parser.add_argument("--no-object", action="store_true")
     parser.add_argument("--no-cutouts", action="store_true")
@@ -499,12 +532,17 @@ def main():
 
     r.ping()
     r.set(args.schema_key, json.dumps(schema).encode("utf-8"))
+    alert_id, start_mode = resolve_start_id(r, args.stream, args.start_id)
+
+    print(
+        f"producer stream={args.stream} start_diaSourceId={alert_id} mode={start_mode}",
+        flush=True,
+    )
 
     interval = 1.0 / args.rate
     next_time = time.perf_counter()
 
     count = 0
-    alert_id = args.start_id
 
     while not STOP:
         if args.max_alerts and count >= args.max_alerts:

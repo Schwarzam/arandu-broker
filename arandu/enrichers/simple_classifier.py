@@ -5,6 +5,8 @@ current detection metrics and writes the result into existing alert fields so
 the downstream worker can ingest without any schema changes.
 """
 
+import time
+
 
 def enrich_alert(alert, context=None):
     dia_source = dict(alert["diaSource"])
