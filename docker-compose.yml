@@ -42,7 +42,7 @@ services:
       - redis
     volumes:
       - .:/app
-    command: python3 -m arandu.producer --rate ${ALERT_RATE:-10}
+    command: python3 -m arandu.producer --rate ${ALERT_RATE:-10} 
 
   enricher:
     build: .
@@ -81,6 +81,6 @@ services:
       - redis
     volumes:
       - .:/app:ro
-    command: python3 -m arandu.monitor
+    command: python3 -m arandu.monitor --disk
     stdin_open: true
     tty: true

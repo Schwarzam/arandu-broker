@@ -63,6 +63,32 @@ class SpeakerTests(unittest.TestCase):
 
         self.assertEqual(session.headers["Authorization"], "Bearer logged-in-token")
 
+    def test_speaker_refreshes_its_login_before_token_expiry(self):
+        now = [0]
+        tokens = iter(["first-token", "refreshed-token"])
+
+        class Client:
+            def __init__(self, **kwargs):
+                self.auth = SimpleNamespace(token=next(tokens))
+
+        session = Session([Response(202, {"count": 1}), Response(202, {"count": 1})])
+        speaker = Speaker(
+            "https://example.test/bulk",
+            base_url="https://example.test",
+            username="user",
+            password="password",
+            login_refresh_seconds=10,
+            session=session,
+            client_factory=Client,
+            clock=lambda: now[0],
+        )
+
+        speaker.publish_batch([alert(1)])
+        now[0] = 10
+        speaker.publish_batch([alert(2)])
+
+        self.assertEqual(session.headers["Authorization"], "Bearer refreshed-token")
+
     def test_payload_uses_stable_alert_id_and_ab_magnitude(self):
         payload = record_to_payload(alert(42), source="RAPID", category="all")
 
@@ -70,6 +96,20 @@ class SpeakerTests(unittest.TestCase):
         self.assertEqual(payload["source"], "RAPID")
         self.assertEqual(payload["category"], "all")
         self.assertEqual(payload["magnitude"], 0.0)
+
+    def test_payload_includes_urls_for_available_cutouts(self):
+        alert_with_cutout = alert(42) | {"cutoutScience": b"fits"}
+        payload = record_to_payload(
+            alert_with_cutout,
+            source="RAPID",
+            category="all",
+            cutout_base_url="https://broker.example/cutouts/",
+        )
+
+        self.assertEqual(
+            payload["payload"]["cutouts"],
+            {"science": "https://broker.example/cutouts/42/science.fits"},
+        )
 
     def test_publish_chunks_at_the_service_limit(self):
         session = Session([Response(202, {"count": 2}), Response(202, {"count": 1})])
