@@ -67,8 +67,9 @@ The enrichment layer sits between the producer and the Postgres ingest worker:
 `arandu.producer` → raw Redis stream → `arandu.enricher` → enriched Redis stream → `arandu.worker`
 
 `enricher.py` consumes from the raw stream using a Redis consumer group, decodes
-the Avro payload, calls a plugin, re-encodes the enriched alert, writes it to
-the enriched stream, and only then `XACK`s the raw message. This means:
+the Avro payload once, calls its ordered plugin pipeline, re-encodes the alert,
+writes all structured results to the enriched stream, and only then `XACK`s the
+raw message. This means:
 
 - multiple enrichers can run in parallel in the same consumer group
 - each raw alert is handled by one enricher instance
@@ -104,6 +105,26 @@ legacy null-valued enrichment.
 Available examples are [simple_classifier.py](/home/schwarz/arandu/arandu/enrichers/simple_classifier.py:1),
 [detection_quality.py](/home/schwarz/arandu/arandu/enrichers/detection_quality.py:1),
 and [lightcurve_summary.py](/home/schwarz/arandu/arandu/enrichers/lightcurve_summary.py:1).
+
+### Multiple models and ordered stages
+
+Use `--plugins` with comma-separated import paths to run every configured model
+for every alert, in order. Each plugin receives the alert returned by the
+previous one, so later stages may depend on earlier transformations while every
+plugin still produces its own `enrichment` row. For example:
+
+```bash
+python3 -m arandu.enricher --plugins \
+  arandu.enrichers.detection_quality,\
+arandu.enrichers.simple_classifier,\
+arandu.enrichers.lightcurve_summary
+```
+
+The Compose service exposes the same setting as `ENRICHER_PLUGINS`. This is the
+low-overhead default: the large alert packet is decoded once and never copied
+once per model. Scale identical pipeline workers to parallelize alerts. A
+future per-model fan-out is only needed when independent models must be scaled
+or scheduled separately.
 
 ### Enrichment context
 
@@ -142,7 +163,8 @@ The example classifier now uses the selected history source through
 1. Create a new file under `arandu/enrichers/`, for example `arandu/enrichers/my_plugin.py`.
 2. Export `enrich_alert(alert)` or `enrich_alert(alert, context)`.
 3. Return the full alert dict after modifying only the fields you want to enrich.
-4. Run the enricher with `--plugin arandu.enrichers.my_plugin`.
+4. Run the enricher with `--plugin arandu.enrichers.my_plugin`, or add it at
+   the desired position in `--plugins`.
 
 Minimal example:
 

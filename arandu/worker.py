@@ -155,7 +155,7 @@ def save_cutout(root, base_url, dia_id, kind, data):
 def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
     """Convert one decoded alert into per-table rows ready for insertion."""
     rows = defaultdict(list)
-    enrichment_metadata = alert.pop("_enrichment_metadata", None) or {}
+    enrichment_metadata = alert.pop("_enrichment_metadata", None) or []
 
     obj = alert.get("diaObject")
     if obj is not None:
@@ -191,8 +191,8 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
         else:
             alert_row[column_field] = None
     rows[m.Alert].append(alert_row)
-    if enrichment_metadata:
-        rows[m.Enrichment].append({"dia_source": dia_id, **enrichment_metadata})
+    for metadata in enrichment_metadata:
+        rows[m.Enrichment].append({"dia_source": dia_id, **metadata})
     return rows
 
 
@@ -243,17 +243,20 @@ def decode_message(r, schema_cache, fields):
 
 def decode_enrichment_metadata(fields):
     """Decode the structured model result stored beside the Avro payload."""
-    payload = fields.get(b"enrichment")
+    payload = fields.get(b"enrichments")
     if payload is None:
-        return {}
-    result = json.loads(payload)
-    return {
-        "enricher_name": fields[b"enricher_name"].decode("utf-8"),
-        "version": fields[b"enricher_version"].decode("utf-8"),
-        "value": result.get("value"),
-        "additionals": result.get("additionals") or {},
-        "enriched_at": parse_optional_timestamp(fields.get(b"enriched_utc")),
-    }
+        return []
+    enriched_at = parse_optional_timestamp(fields.get(b"enriched_utc"))
+    return [
+        {
+            "enricher_name": result["enricher_name"],
+            "version": result["version"],
+            "value": result.get("value"),
+            "additionals": result.get("additionals") or {},
+            "enriched_at": enriched_at,
+        }
+        for result in json.loads(payload)
+    ]
 
 
 def drain(r, schema_cache, args, messages):

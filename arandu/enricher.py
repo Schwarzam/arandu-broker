@@ -63,6 +63,10 @@ def load_plugin(module_name):
     return module, enrich
 
 
+def load_plugins(module_names):
+    return [load_plugin(name) for name in module_names]
+
+
 def call_plugin(enrich_alert, alert, context):
     params = inspect.signature(enrich_alert).parameters
     if len(params) >= 2:
@@ -107,7 +111,7 @@ def acknowledge_and_delete(client, stream, group, message_ids):
     return client.xdel(stream, *message_ids)
 
 
-def drain(client, schema_cache, module, enrich_alert, context, args, messages):
+def drain(client, schema_cache, plugins, context, args, messages):
     ack_ids = []
     metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_seen", len(messages))
     for msg_id, fields in messages:
@@ -123,14 +127,25 @@ def drain(client, schema_cache, module, enrich_alert, context, args, messages):
             continue
 
         try:
-            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls")
-            result = normalize_plugin_result(call_plugin(enrich_alert, alert, context))
-            enriched = result.alert
-            if enriched is None:
-                raise RuntimeError("enrich_alert returned None")
-            enricher_name, version = plugin_identity(module, args.plugin)
+            enriched = alert
+            enrichments = []
+            for module_name, (module, enrich_alert) in zip(args.plugins, plugins):
+                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls")
+                result = normalize_plugin_result(call_plugin(enrich_alert, enriched, context))
+                enriched = result.alert
+                if enriched is None:
+                    raise RuntimeError(f"{module_name!r} returned no alert")
+                enricher_name, version = plugin_identity(module, module_name)
+                enrichments.append(
+                    {
+                        "enricher_name": enricher_name,
+                        "version": version,
+                        "value": result.value,
+                        "additionals": result.additionals,
+                    }
+                )
             enrichment_payload = json.dumps(
-                {"value": result.value, "additionals": result.additionals},
+                enrichments,
                 allow_nan=False,
             ).encode("utf-8")
         except Exception as exc:  # noqa: BLE001
@@ -152,9 +167,7 @@ def drain(client, schema_cache, module, enrich_alert, context, args, messages):
                         datetime.now(timezone.utc).isoformat().encode("utf-8"),
                     ),
                     b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
-                    b"enricher_name": str(enricher_name).encode("utf-8"),
-                    b"enricher_version": str(version).encode("utf-8"),
-                    b"enrichment": enrichment_payload,
+                    b"enrichments": enrichment_payload,
                     b"payload": payload,
                 },
             )
@@ -191,6 +204,11 @@ def main():
         help="Import path exposing enrich_alert(alert)",
     )
     parser.add_argument(
+        "--plugins",
+        default=None,
+        help="Comma-separated ordered plugin import paths; overrides --plugin",
+    )
+    parser.add_argument(
         "--history-limit",
         type=int,
         default=50,
@@ -209,7 +227,12 @@ def main():
     )
     args = parser.parse_args()
 
-    module, enrich_alert = load_plugin(args.plugin)
+    args.plugins = (
+        [name.strip() for name in args.plugins.split(",") if name.strip()]
+        if args.plugins
+        else [args.plugin]
+    )
+    plugins = load_plugins(args.plugins)
     client = redis.Redis(**db.REDIS, decode_responses=False)
     client.ping()
     metrics.set_runtime(
@@ -240,7 +263,7 @@ def main():
 
     print(
         f"enricher {args.consumer}: {args.input_stream} -> {args.output_stream} "
-        f"(group {args.group}, plugin={args.plugin}, history_mode={args.history_mode})",
+        f"(group {args.group}, plugins={','.join(args.plugins)}, history_mode={args.history_mode})",
         flush=True,
     )
 
@@ -255,7 +278,7 @@ def main():
             count=args.batch,
         )
         if claimed:
-            ack_ids = drain(client, schema_cache, module, enrich_alert, context, args, claimed)
+            ack_ids = drain(client, schema_cache, plugins, context, args, claimed)
             if ack_ids:
                 deleted = acknowledge_and_delete(
                     client, args.input_stream, args.group, ack_ids
@@ -278,7 +301,7 @@ def main():
         if not resp:
             continue
         for _stream, messages in resp:
-            ack_ids = drain(client, schema_cache, module, enrich_alert, context, args, messages)
+            ack_ids = drain(client, schema_cache, plugins, context, args, messages)
             if ack_ids:
                 deleted = acknowledge_and_delete(
                     client, args.input_stream, args.group, ack_ids

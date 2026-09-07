@@ -55,7 +55,7 @@ services:
       - redis
     volumes:
       - .:/app
-    command: python3 -m arandu.enricher --plugin ${ENRICHER_PLUGIN:-arandu.enrichers.simple_classifier} --history-mode payload
+    command: python3 -m arandu.enricher --plugins ${ENRICHER_PLUGINS:-arandu.enrichers.detection_quality,arandu.enrichers.simple_classifier,arandu.enrichers.lightcurve_summary} --history-mode payload
 
   worker:
     build: .
@@ -84,4 +84,3 @@ services:
     command: python3 -m arandu.monitor
     stdin_open: true
     tty: true
-
