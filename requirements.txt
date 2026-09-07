@@ -1,4 +1,5 @@
 redis
+adss
 fastavro
 astropy
 numpy
@@ -6,5 +7,6 @@ peewee
 psycopg2-binary
 python-dotenv
 rich
+requests
 pandas
 matplotlib

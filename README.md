@@ -31,9 +31,16 @@ THE broker
   python3 -m arandu.enricher
   python3 -m arandu.enricher --consumer enricher-2
 
-  # 6. Ingest enriched alerts into Postgres
+  # 6. Ingest enriched alerts into Postgres (and optionally bulk-publish them)
   python3 -m arandu.worker
   python3 -m arandu.worker --consumer worker-2
+
+  # Enable the final ADSS bulk-publisher stage.  It logs into ADSS using the
+  # configured SPEAKER_USERNAME and SPEAKER_PASSWORD, unless SPEAKER_TOKEN is set.
+  # Messages are ACKed only after both Postgres and ADSS accept them.
+  export SPEAKER_ENABLED=true
+  export SPEAKER_CATEGORY=all  # must be an existing ADSS category
+  python3 -m arandu.worker
 
   # 7. Live dashboard
   python3 -m arandu.monitor
@@ -52,6 +59,9 @@ Initialize schema once:
 
 Run the pipeline:
   docker compose up -d redis nginx producer enricher worker
+
+Then start or recreate the worker:
+  docker compose up -d --force-recreate worker
 
 Scale enrichers horizontally:
   docker compose up -d --scale enricher=3 enricher

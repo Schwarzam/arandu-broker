@@ -38,3 +38,19 @@ REDIS_GROUP = REDIS_INGEST_GROUP
 CUTOUT_DIR = os.getenv("CUTOUT_DIR", str(ROOT / "data" / "cutouts"))
 CUTOUT_BASE_URL = os.getenv("CUTOUT_BASE_URL", "http://localhost:8080/cutouts")
 SAVE_CUTOUTS = os.getenv("SAVE_CUTOUTS", "true").lower() in ("1", "true", "yes", "on")
+
+# Final delivery stage.  It is opt-in so a local pipeline never accidentally
+# publishes to an external alert service.
+SPEAKER_ENABLED = os.getenv("SPEAKER_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+SPEAKER_ENDPOINT = os.getenv(
+    "SPEAKER_ENDPOINT",
+    "https://ai-scope.cbpf.br/adss/v1/alerts/ingest/bulk",
+)
+SPEAKER_TOKEN = os.getenv("SPEAKER_TOKEN", "")
+SPEAKER_BASE_URL = os.getenv("SPEAKER_BASE_URL", "https://ai-scope.cbpf.br")
+SPEAKER_USERNAME = os.getenv("SPEAKER_USERNAME", "")
+SPEAKER_PASSWORD = os.getenv("SPEAKER_PASSWORD", "")
+SPEAKER_SOURCE = os.getenv("SPEAKER_SOURCE", "RAPID")
+SPEAKER_CATEGORY = os.getenv("SPEAKER_CATEGORY", "all")
+SPEAKER_CHUNK_SIZE = int(os.getenv("SPEAKER_CHUNK_SIZE", "200"))
+SPEAKER_TIMEOUT = float(os.getenv("SPEAKER_TIMEOUT", "30"))

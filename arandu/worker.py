@@ -37,6 +37,7 @@ import redis
 from arandu import db
 from arandu import metrics
 from arandu import models as m
+from arandu.speaker import Speaker
 
 STOP = False
 
@@ -259,7 +260,28 @@ def decode_enrichment_metadata(fields):
     ]
 
 
-def drain(r, schema_cache, args, messages):
+def publish_alerts(r, speaker, decoded):
+    """Send committed alerts to the final service before Redis ACKs them."""
+    if speaker is None or not decoded:
+        return
+    alerts = [payload["alert"] for _, payload in decoded]
+    metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "messages_seen", len(alerts))
+    metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_attempted", len(alerts))
+    try:
+        accepted = speaker.publish_batch(alerts)
+    except Exception:  # noqa: BLE001 - leave all messages pending for redelivery
+        metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_failed")
+        raise
+    metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "published_messages", accepted)
+    metrics.incr(
+        r,
+        metrics.SPEAKER_METRICS_KEY,
+        "published_batches",
+        (len(alerts) + speaker.chunk_size - 1) // speaker.chunk_size,
+    )
+
+
+def drain(r, schema_cache, args, messages, speaker=None):
     """Decode + insert a batch of (msg_id, fields); return ids to ACK."""
     decoded = []
     ack_ids = []
@@ -275,6 +297,7 @@ def drain(r, schema_cache, args, messages):
     if not decoded:
         return ack_ids
 
+    inserted = []
     try:
         ingest_batch(
             [payload["alert"] | {"_enrichment_metadata": payload["metadata"]} for _, payload in decoded],
@@ -282,8 +305,8 @@ def drain(r, schema_cache, args, messages):
             args.cutout_dir,
             args.cutout_base_url,
         )
-        ack_ids.extend(msg_id for msg_id, _ in decoded)
-        metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages", len(ack_ids))
+        inserted = decoded
+        metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages", len(inserted))
     except Exception as exc:  # noqa: BLE001 - isolate bad rows without dropping the batch
         metrics.incr(r, metrics.INGEST_METRICS_KEY, "batch_insert_failed")
         print(
@@ -299,11 +322,18 @@ def drain(r, schema_cache, args, messages):
                     args.cutout_dir,
                     args.cutout_base_url,
                 )
-                ack_ids.append(msg_id)
+                inserted.append((msg_id, payload))
                 metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages")
             except Exception as single_exc:  # noqa: BLE001 - keep worker alive, leave msg pending
                 metrics.incr(r, metrics.INGEST_METRICS_KEY, "message_insert_failed")
                 print(f"ERROR msg {msg_id!r}: {single_exc}", file=sys.stderr, flush=True)
+    try:
+        publish_alerts(r, speaker, inserted)
+    except Exception as exc:  # noqa: BLE001 - retain Redis messages for retry
+        print(f"ERROR final alert publish ({len(inserted)} alerts): {exc}", file=sys.stderr, flush=True)
+        return ack_ids
+
+    ack_ids.extend(msg_id for msg_id, _ in inserted)
     return ack_ids
 
 
@@ -327,6 +357,20 @@ def main():
                      default=db.SAVE_CUTOUTS, help="Write FITS cutouts to disk (default)")
     cut.add_argument("--no-cutouts", dest="save_cutouts", action="store_false",
                      help="Discard incoming cutouts; store NULL paths")
+    speak = parser.add_mutually_exclusive_group()
+    speak.add_argument(
+        "--speak",
+        dest="speak",
+        action="store_true",
+        default=db.SPEAKER_ENABLED,
+        help="Publish committed alerts to the configured bulk alert endpoint",
+    )
+    speak.add_argument(
+        "--no-speak",
+        dest="speak",
+        action="store_false",
+        help="Do not run the final external alert-delivery stage",
+    )
     args = parser.parse_args()
 
     if args.save_cutouts:
@@ -341,6 +385,25 @@ def main():
         stream=args.stream,
         group=args.group,
     )
+    metrics.set_text(r, metrics.SPEAKER_METRICS_KEY, "enabled", args.speak)
+    speaker = None
+    if args.speak:
+        speaker = Speaker(
+            db.SPEAKER_ENDPOINT,
+            db.SPEAKER_TOKEN,
+            base_url=db.SPEAKER_BASE_URL,
+            username=db.SPEAKER_USERNAME,
+            password=db.SPEAKER_PASSWORD,
+            source=db.SPEAKER_SOURCE,
+            category=db.SPEAKER_CATEGORY,
+            chunk_size=db.SPEAKER_CHUNK_SIZE,
+            timeout=db.SPEAKER_TIMEOUT,
+        )
+        metrics.set_runtime(
+            r,
+            metrics.SPEAKER_METRICS_KEY,
+            stream=args.stream,
+        )
 
     # Create the consumer group (idempotent).
     try:
@@ -356,7 +419,7 @@ def main():
     cutout_mode = f"disk:{args.cutout_dir}" if args.save_cutouts else "disabled"
     print(
         f"worker {args.consumer}: {args.stream} -> {db.SCHEMA} "
-        f"(group {args.group}, cutouts={cutout_mode})",
+        f"(group {args.group}, cutouts={cutout_mode}, speaker={'enabled' if speaker else 'disabled'})",
         flush=True,
     )
 
@@ -368,7 +431,7 @@ def main():
             min_idle_time=args.min_idle_ms, start_id=cursor, count=args.batch,
         )
         if claimed:
-            ack_ids = drain(r, schema_cache, args, claimed)
+            ack_ids = drain(r, schema_cache, args, claimed, speaker)
             if ack_ids:
                 deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)
@@ -388,7 +451,7 @@ def main():
         if not resp:
             continue
         for _stream, messages in resp:
-            ack_ids = drain(r, schema_cache, args, messages)
+            ack_ids = drain(r, schema_cache, args, messages, speaker)
             if ack_ids:
                 deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)

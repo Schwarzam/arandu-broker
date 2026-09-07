@@ -6,12 +6,16 @@ This document summarizes what the current pipeline does, using the implementatio
 - `arandu/enricher.py`
 - `arandu/enrichment.py`
 - `arandu/worker.py`
+- `arandu/speaker.py`
 - `arandu/models.py`
 - `arandu/db.py`
 
 The default runtime path is:
 
 `producer -> Redis raw stream -> enricher -> Redis enriched stream -> worker -> Postgres + cutout files`
+
+When `SPEAKER_ENABLED=true`, the worker appends `speaker -> ADSS` as its final,
+bulk-delivery stage.
 
 ## 1. High-level pipeline
 
@@ -33,7 +37,9 @@ flowchart LR
     W -->|decode + normalize + bulk upsert| PG["Postgres schema\narandu"]
     W -->|optional FITS write| FS["CUTOUT_DIR\n<diaSourceId>/{difference,science,template}.fits"]
     W -->|store URL paths| PG
-    W -->|XACK enriched message after DB commit| R2
+    W -->|committed alert batches| SP["speaker.py\nADSS bulk publisher"]
+    SP -->|POST /alerts/ingest/bulk| ADSS["ADSS alert service"]
+    W -->|XACK enriched message after DB + ADSS success| R2
 
     M["monitor.py"] --> R1
     M --> R2
@@ -52,6 +58,7 @@ sequenceDiagram
     participant RE as Redis enriched stream
     participant W as Worker
     participant FS as Cutout filesystem
+    participant ADSS as ADSS
 
     P->>RR: XADD raw alert\nschema_key + created_utc + payload
     E->>RR: XREADGROUP / XAUTOCLAIM
@@ -75,6 +82,8 @@ sequenceDiagram
     W->>DB: Upsert alert row
     W->>DB: Upsert enrichment row
     W->>DB: Commit
+    W->>W: Map committed records to ADSS bulk payload
+    W->>ADSS: POST /alerts/ingest/bulk
     W->>RE: XACK + XDEL enriched message
 ```
 
@@ -94,7 +103,7 @@ flowchart TD
 The code uses the same safety pattern in both consumers:
 
 - `enricher.py`: ACKs only after the enriched message is published.
-- `worker.py`: ACKs only after the Postgres transaction completes.
+- `worker.py`: ACKs only after the Postgres transaction and optional ADSS bulk publish complete.
 - both use `XAUTOCLAIM` on startup to reclaim pending messages from crashed consumers.
 - the worker uses `ON CONFLICT DO NOTHING`, so replays are intentionally idempotent.
 
@@ -245,4 +254,6 @@ If you want to reason about failures, think of the system as two durable queue b
 
 Each boundary is protected by consumer-group pending state plus delayed ACKs. The
 worker then fans one alert out into the normalized database tables and optional
-filesystem artifacts.
+filesystem artifacts.  With `SPEAKER_ENABLED=true`, it finishes by sending the
+same committed alert batch to ADSS using `speaker.py`; a failed delivery leaves
+the Redis messages pending for redelivery.

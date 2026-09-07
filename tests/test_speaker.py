@@ -1,0 +1,116 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from arandu.speaker import Speaker, SpeakerError, record_to_payload
+from arandu.worker import drain
+
+
+class Response:
+    def __init__(self, status_code, body=None, text=""):
+        self.status_code = status_code
+        self.body = body
+        self.text = text
+
+    def json(self):
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
+class Session:
+    def __init__(self, responses):
+        self.headers = {}
+        self.responses = iter(responses)
+        self.requests = []
+
+    def post(self, endpoint, *, json, timeout):
+        self.requests.append((endpoint, json, timeout))
+        return next(self.responses)
+
+
+class Redis:
+    def __init__(self):
+        self.metrics = {}
+
+    def hincrby(self, key, field, amount=1):
+        self.metrics[(key, field)] = self.metrics.get((key, field), 0) + amount
+
+
+def alert(alert_id):
+    return {
+        "diaSourceId": alert_id,
+        "diaSource": {"ra": 12.3, "dec": -45.6, "psfFlux": 3631000000000.0, "band": "r"},
+    }
+
+
+class SpeakerTests(unittest.TestCase):
+    def test_speaker_logs_in_when_no_token_is_configured(self):
+        class Client:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.auth = SimpleNamespace(token="logged-in-token")
+
+        session = Session([])
+        Speaker(
+            "https://example.test/bulk",
+            base_url="https://example.test",
+            username="user",
+            password="password",
+            session=session,
+            client_factory=Client,
+        )
+
+        self.assertEqual(session.headers["Authorization"], "Bearer logged-in-token")
+
+    def test_payload_uses_stable_alert_id_and_ab_magnitude(self):
+        payload = record_to_payload(alert(42), source="RAPID", category="all")
+
+        self.assertEqual(payload["alert_id"], "42")
+        self.assertEqual(payload["source"], "RAPID")
+        self.assertEqual(payload["category"], "all")
+        self.assertEqual(payload["magnitude"], 0.0)
+
+    def test_publish_chunks_at_the_service_limit(self):
+        session = Session([Response(202, {"count": 2}), Response(202, {"count": 1})])
+        speaker = Speaker("https://example.test/bulk", "token", chunk_size=2, session=session)
+
+        accepted = speaker.publish_batch([alert(1), alert(2), alert(3)])
+
+        self.assertEqual(accepted, 3)
+        self.assertEqual([len(request[1]["alerts"]) for request in session.requests], [2, 1])
+        self.assertEqual(session.headers["Authorization"], "Bearer token")
+
+    def test_partial_acceptance_is_not_acknowledged(self):
+        session = Session([Response(202, {"count": 1})])
+        speaker = Speaker("https://example.test/bulk", "token", session=session)
+
+        with self.assertRaises(SpeakerError):
+            speaker.publish_batch([alert(1), alert(2)])
+
+    def test_worker_acks_only_after_speaker_accepts_committed_alerts(self):
+        redis_client = Redis()
+        args = SimpleNamespace(save_cutouts=False, cutout_dir="", cutout_base_url="")
+        decoded = {"alert": alert(1), "metadata": []}
+
+        class FailingSpeaker:
+            chunk_size = 200
+
+            def publish_batch(self, alerts):
+                self.alerts = alerts
+                raise SpeakerError("unavailable")
+
+        speaker = FailingSpeaker()
+        with (
+            patch("arandu.worker.decode_message", return_value=decoded),
+            patch("arandu.worker.ingest_batch") as ingest_batch,
+        ):
+            ack_ids = drain(redis_client, {}, args, [(b"1-0", {})], speaker)
+
+        ingest_batch.assert_called_once()
+        self.assertEqual(speaker.alerts, [alert(1)])
+        self.assertEqual(ack_ids, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,7 @@ from arandu import db
 METRICS_PREFIX = "arandu:metrics"
 ENRICHER_METRICS_KEY = f"{METRICS_PREFIX}:enricher"
 INGEST_METRICS_KEY = f"{METRICS_PREFIX}:worker"
+SPEAKER_METRICS_KEY = f"{METRICS_PREFIX}:speaker"
 
 
 def incr(redis_client, key, field, amount=1):

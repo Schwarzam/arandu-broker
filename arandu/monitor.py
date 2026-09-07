@@ -181,9 +181,10 @@ def gather_metrics(r):
             "ok": True,
             "enricher": metrics.load_hash(r, metrics.ENRICHER_METRICS_KEY),
             "worker": metrics.load_hash(r, metrics.INGEST_METRICS_KEY),
+            "speaker": metrics.load_hash(r, metrics.SPEAKER_METRICS_KEY),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc), "enricher": {}, "worker": {}}
+        return {"ok": False, "error": str(exc), "enricher": {}, "worker": {}, "speaker": {}}
 
 
 # --------------------------------------------------------------------------- #
@@ -304,11 +305,15 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
     mtab = Table(box=box.SIMPLE, expand=True)
     mtab.add_column("component", style="cyan")
     mtab.add_column("seen", justify="right")
-    mtab.add_column("acked", justify="right")
+    mtab.add_column("completed", justify="right")
     mtab.add_column("failed", justify="right")
     mtab.add_column("detail", justify="right")
     if metric_data["ok"]:
-        for name, data in (("enricher", metric_data["enricher"]), ("worker", metric_data["worker"])):
+        for name, data in (
+            ("enricher", metric_data["enricher"]),
+            ("worker", metric_data["worker"]),
+            ("speaker", metric_data["speaker"]),
+        ):
             failed = (
                 int(data.get("decode_failed", 0))
                 + int(data.get("plugin_failed", 0))
@@ -330,16 +335,23 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
                 detail.append(f"row={data['message_insert_failed']}")
             if data.get("message_failed"):
                 detail.append(f"other={data['message_failed']}")
+            if data.get("publish_attempted"):
+                detail.append(f"attempted={data['publish_attempted']}")
+            if data.get("published_batches"):
+                detail.append(f"batches={data['published_batches']}")
+            if name == "speaker":
+                detail.append(f"enabled={data.get('enabled', 'false')}")
             mtab.add_row(
                 name,
                 human(int(data.get("messages_seen", 0))),
-                human(int(data.get("acked_messages", 0))),
+                human(int(data.get("published_messages", data.get("acked_messages", 0)))),
                 human(failed),
                 ", ".join(detail) if detail else "-",
             )
         msub = Text(
             "redis hashes: "
-            f"{metrics.ENRICHER_METRICS_KEY}, {metrics.INGEST_METRICS_KEY}",
+            f"{metrics.ENRICHER_METRICS_KEY}, {metrics.INGEST_METRICS_KEY}, "
+            f"{metrics.SPEAKER_METRICS_KEY}",
             style="dim",
         )
     else:
