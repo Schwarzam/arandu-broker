@@ -37,9 +37,14 @@ THE broker
 
   # Enable the final ADSS bulk-publisher stage.  It logs into ADSS using the
   # configured SPEAKER_USERNAME and SPEAKER_PASSWORD, unless SPEAKER_TOKEN is set.
-  # Messages are ACKed only after both Postgres and ADSS accept them.
+  # It re-authenticates every 7h45m by default; set SPEAKER_LOGIN_REFRESH_SECONDS
+  # to use a different safety margin. Messages are ACKed only after both Postgres
+  # and ADSS accept them.
   export SPEAKER_ENABLED=true
   export SPEAKER_CATEGORY=all  # must be an existing ADSS category
+  # ADSS listeners outside this machine need a publicly reachable cutout host.
+  # Set this before starting the worker so published alerts carry usable URLs.
+  export CUTOUT_BASE_URL=https://broker.example.org/cutouts
   python3 -m arandu.worker
 
   # 7. Live dashboard

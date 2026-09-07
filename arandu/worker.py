@@ -396,8 +396,10 @@ def main():
             password=db.SPEAKER_PASSWORD,
             source=db.SPEAKER_SOURCE,
             category=db.SPEAKER_CATEGORY,
+            cutout_base_url=args.cutout_base_url,
             chunk_size=db.SPEAKER_CHUNK_SIZE,
             timeout=db.SPEAKER_TIMEOUT,
+            login_refresh_seconds=db.SPEAKER_LOGIN_REFRESH_SECONDS,
         )
         metrics.set_runtime(
             r,

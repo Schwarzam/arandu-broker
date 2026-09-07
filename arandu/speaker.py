@@ -8,6 +8,7 @@ it.
 """
 
 import math
+import time
 
 import adss
 import requests
@@ -15,6 +16,13 @@ import requests
 
 class SpeakerError(RuntimeError):
     """The final alert-delivery service did not accept a bulk request."""
+
+
+CUTOUTS = (
+    ("cutoutScience", "science"),
+    ("cutoutTemplate", "template"),
+    ("cutoutDifference", "difference"),
+)
 
 
 def login(base_url, username, password, *, client_factory=adss.ADSSClient):
@@ -33,10 +41,33 @@ def flux_njy_to_mag(flux_njy):
     return None
 
 
-def record_to_payload(record, *, source, category):
+def record_to_payload(record, *, source, category, cutout_base_url=None):
     """Map a RAPID Avro record to the ADSS bulk-ingest payload contract."""
     dia_source = record.get("diaSource") or {}
     flux = dia_source.get("psfFlux")
+    payload = {
+        "snr": dia_source.get("snr"),
+        "psfFlux": flux,
+        "psfFluxErr": dia_source.get("psfFluxErr"),
+        "extendedness": dia_source.get("extendedness"),
+        "sharpness": dia_source.get("sharpness"),
+        "roundness1": dia_source.get("roundness1"),
+        "roundness2": dia_source.get("roundness2"),
+        "flags": dia_source.get("flags"),
+        "sca": dia_source.get("sca"),
+        "field": dia_source.get("field"),
+        "hp6": dia_source.get("hp6"),
+        "hp9": dia_source.get("hp9"),
+    }
+    if cutout_base_url:
+        cutouts = {
+            kind: f"{cutout_base_url.rstrip('/')}/{record['diaSourceId']}/{kind}.fits"
+            for field, kind in CUTOUTS
+            if record.get(field) is not None
+        }
+        if cutouts:
+            payload["cutouts"] = cutouts
+
     return {
         "alert_id": str(record["diaSourceId"]),
         "source": source,
@@ -46,20 +77,7 @@ def record_to_payload(record, *, source, category):
         "mjd": dia_source.get("midpointMjdTai"),
         "magnitude": flux_njy_to_mag(flux),
         "filter_band": dia_source.get("band"),
-        "payload": {
-            "snr": dia_source.get("snr"),
-            "psfFlux": flux,
-            "psfFluxErr": dia_source.get("psfFluxErr"),
-            "extendedness": dia_source.get("extendedness"),
-            "sharpness": dia_source.get("sharpness"),
-            "roundness1": dia_source.get("roundness1"),
-            "roundness2": dia_source.get("roundness2"),
-            "flags": dia_source.get("flags"),
-            "sca": dia_source.get("sca"),
-            "field": dia_source.get("field"),
-            "hp6": dia_source.get("hp6"),
-            "hp9": dia_source.get("hp9"),
-        },
+        "payload": payload,
     }
 
 
@@ -76,10 +94,13 @@ class Speaker:
         password=None,
         source="RAPID",
         category="all",
+        cutout_base_url=None,
         chunk_size=200,
         timeout=30,
+        login_refresh_seconds=7 * 60 * 60 + 45 * 60,
         session=None,
         client_factory=adss.ADSSClient,
+        clock=None,
     ):
         if not endpoint:
             raise ValueError("speaker endpoint is required")
@@ -89,19 +110,49 @@ class Speaker:
             token = login(base_url, username, password, client_factory=client_factory)
         if not 1 <= chunk_size <= 1000:
             raise ValueError("speaker chunk_size must be between 1 and 1000")
+        if login_refresh_seconds <= 0:
+            raise ValueError("speaker login_refresh_seconds must be positive")
 
         self.endpoint = endpoint
+        self.base_url = base_url
+        self.username = username
+        self.password = password
         self.source = source
         self.category = category
+        self.cutout_base_url = cutout_base_url
         self.chunk_size = chunk_size
         self.timeout = timeout
+        self.login_refresh_seconds = login_refresh_seconds
+        self.client_factory = client_factory
+        self.clock = clock or time.monotonic
+        self.next_login = (
+            self.clock() + login_refresh_seconds if username and password else None
+        )
         self.session = session or requests.Session()
+        self._set_token(token)
+
+    def _set_token(self, token):
         self.session.headers.update(
             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         )
 
+    def refresh_login_if_due(self):
+        """Re-authenticate before the ADSS bearer token reaches its lifetime."""
+        if self.next_login is None or self.clock() < self.next_login:
+            return False
+        token = login(
+            self.base_url,
+            self.username,
+            self.password,
+            client_factory=self.client_factory,
+        )
+        self._set_token(token)
+        self.next_login = self.clock() + self.login_refresh_seconds
+        return True
+
     def publish_batch(self, alerts):
         """Publish all alerts and return the number accepted by the service."""
+        self.refresh_login_if_due()
         accepted = 0
         for start in range(0, len(alerts), self.chunk_size):
             chunk = alerts[start:start + self.chunk_size]
@@ -109,7 +160,12 @@ class Speaker:
                 self.endpoint,
                 json={
                     "alerts": [
-                        record_to_payload(alert, source=self.source, category=self.category)
+                        record_to_payload(
+                            alert,
+                            source=self.source,
+                            category=self.category,
+                            cutout_base_url=self.cutout_base_url,
+                        )
                         for alert in chunk
                     ]
                 },
