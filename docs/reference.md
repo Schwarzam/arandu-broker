@@ -75,6 +75,16 @@ the enriched stream, and only then `XACK`s the raw message. This means:
 - if an enricher crashes before publishing, the message stays pending and can be reclaimed
 - if it crashes after publishing but before `XACK`, the raw alert can be replayed, so plugins should remain idempotent
 
+The Redis streams are work queues, not a long-term alert archive. After a
+successful downstream handoff, each consumer `XACK`s and then `XDEL`s its
+source entry: the enricher removes the raw entry after publishing its enriched
+copy, and the database worker removes the enriched entry after its Postgres
+transaction commits. Postgres is therefore the durable system of record.
+
+Do not add a second consumer group to either queue without changing this
+policy: `XDEL` removes the entry for every group. Use a separate fan-out stream
+or a retained stream if another independent consumer needs replay access.
+
 ### Plugin contract
 
 A plugin is a Python module with a callable named `enrich_alert`.

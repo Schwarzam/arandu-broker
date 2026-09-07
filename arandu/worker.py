@@ -126,6 +126,12 @@ def parse_optional_timestamp(value):
     return datetime.fromisoformat(value)
 
 
+def acknowledge_and_delete(client, stream, group, message_ids):
+    """Delete queue entries only after their Postgres transaction committed."""
+    client.xack(stream, group, *message_ids)
+    return client.xdel(stream, *message_ids)
+
+
 def save_cutout(root, base_url, dia_id, kind, data):
     """Write one FITS cutout to disk and return the URL nginx will serve.
 
@@ -359,9 +365,10 @@ def main():
         if claimed:
             ack_ids = drain(r, schema_cache, args, claimed)
             if ack_ids:
-                r.xack(args.stream, args.group, *ack_ids)
+                deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)
                 metrics.incr(r, metrics.INGEST_METRICS_KEY, "acked_messages", len(ack_ids))
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "deleted_messages", deleted)
         cursor = claimed_cursor
         if cursor in (b"0-0", "0-0"):
             break
@@ -378,9 +385,10 @@ def main():
         for _stream, messages in resp:
             ack_ids = drain(r, schema_cache, args, messages)
             if ack_ids:
-                r.xack(args.stream, args.group, *ack_ids)
+                deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)
                 metrics.incr(r, metrics.INGEST_METRICS_KEY, "acked_messages", len(ack_ids))
+                metrics.incr(r, metrics.INGEST_METRICS_KEY, "deleted_messages", deleted)
                 print(f"acked={len(ack_ids)} total={total}", flush=True)
 
     db.database.close()

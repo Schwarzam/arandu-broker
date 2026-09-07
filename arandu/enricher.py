@@ -76,6 +76,17 @@ def encode_avro(schema, alert):
     return buf.getvalue()
 
 
+def acknowledge_and_delete(client, stream, group, message_ids):
+    """Remove source entries after their enriched copies have been published.
+
+    This stream is a single-consumer-group work queue, not a replay archive.
+    XACK preserves crash recovery until the downstream XADD succeeds; XDEL then
+    releases the binary alert payload from Redis memory.
+    """
+    client.xack(stream, group, *message_ids)
+    return client.xdel(stream, *message_ids)
+
+
 def drain(client, schema_cache, enrich_alert, context, args, messages):
     ack_ids = []
     metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_seen", len(messages))
@@ -221,9 +232,12 @@ def main():
         if claimed:
             ack_ids = drain(client, schema_cache, enrich_alert, context, args, claimed)
             if ack_ids:
-                client.xack(args.input_stream, args.group, *ack_ids)
+                deleted = acknowledge_and_delete(
+                    client, args.input_stream, args.group, ack_ids
+                )
                 total += len(ack_ids)
                 metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "acked_messages", len(ack_ids))
+                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "deleted_messages", deleted)
         cursor = claimed_cursor
         if cursor in (b"0-0", "0-0"):
             break
@@ -241,9 +255,12 @@ def main():
         for _stream, messages in resp:
             ack_ids = drain(client, schema_cache, enrich_alert, context, args, messages)
             if ack_ids:
-                client.xack(args.input_stream, args.group, *ack_ids)
+                deleted = acknowledge_and_delete(
+                    client, args.input_stream, args.group, ack_ids
+                )
                 total += len(ack_ids)
                 metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "acked_messages", len(ack_ids))
+                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "deleted_messages", deleted)
                 print(f"acked={len(ack_ids)} total={total}", flush=True)
 
     if not db.database.is_closed():
