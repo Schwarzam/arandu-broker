@@ -59,8 +59,8 @@ sequenceDiagram
     E->>E: Decode Avro payload
     E->>DB: Optional history reads via EnrichmentContext
     E->>E: Run plugin enrich_alert(...)
-    E->>RE: XADD enriched alert\n+ enriched_utc + enriched_by + source_msg_id
-    E->>RR: XACK raw message
+    E->>RE: XADD enriched alert\n+ enriched_utc + enricher_name + version + enrichment JSON
+    E->>RR: XACK + XDEL raw message
 
     W->>RE: XREADGROUP / XAUTOCLAIM
     W->>RE: GET schema_key
@@ -75,7 +75,7 @@ sequenceDiagram
     W->>DB: Upsert alert row
     W->>DB: Upsert enrichment row
     W->>DB: Commit
-    W->>RE: XACK enriched message
+    W->>RE: XACK + XDEL enriched message
 ```
 
 ## 3. Retry and delivery semantics
@@ -166,7 +166,6 @@ erDiagram
 
     ALERT {
         bigint dia_source_id PK, FK
-        text observation_reason
         text target_name
         text cutout_difference
         text cutout_science
@@ -184,13 +183,13 @@ erDiagram
     }
 
     ENRICHMENT {
-        bigint dia_source_id PK, FK
-        text observation_reason
-        text target_name
-        real reliability
+        bigint enrichment_id PK
+        bigint dia_source_id FK
+        text enricher_name
+        text version
+        jsonb value
         timestamptz enriched_at
-        text enriched_by
-        text source_msg_id
+        jsonb additionals
     }
 
     MPC_ORBITS {
@@ -209,7 +208,7 @@ erDiagram
 ```mermaid
 flowchart TD
     DS["dia_source\ncurrent detection + previous detections"] --> A["alert\none top-level row per ingested alert"]
-    A --> EN["enrichment\nwho enriched it and when"]
+    DS --> EN["enrichment\nversioned model predictions (0..N)"]
     A --> SS["ss_source\nsolar-system association if present"]
     DO["dia_object\nobject-level aggregate state"] --> DS
     DO --> DFS["dia_forced_source\nforced photometry history"]
@@ -219,7 +218,8 @@ flowchart TD
 Important relationship notes from the models:
 
 - `alert` is effectively the central per-ingested-alert table.
-- `enrichment` is a 1:1 extension of `alert`.
+- `enrichment` is an append-only, many-to-one relation to `dia_source`; a
+  source can have results from multiple model names and versions.
 - `ss_source` hangs off `alert`, not directly off `dia_source` in the ORM model.
 - `dia_source` contains both the current detection and historical detections from `prvDiaSources`.
 - `mpc_orbits` is currently stored as a standalone keyed table with no foreign key.

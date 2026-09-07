@@ -72,6 +72,11 @@ def upsert_many(model, rows, chunk_size=200):
     seen = set()
     for row in rows:
         pk_value = row.get(pk_name)
+        if pk_value is None:
+            # Auto-generated keys (for example enrichment_id) cannot be
+            # deduplicated before PostgreSQL assigns them.
+            deduped.append(row)
+            continue
         if pk_value in seen:
             continue
         seen.add(pk_value)
@@ -176,7 +181,6 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
     dia_id = alert["diaSourceId"]
     alert_row = {
         "dia_source": dia_id,
-        "observation_reason": alert.get("observation_reason"),
         "target_name": alert.get("target_name"),
     }
     for payload_field, column_field, kind in CUTOUTS:
@@ -187,17 +191,8 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
         else:
             alert_row[column_field] = None
     rows[m.Alert].append(alert_row)
-    rows[m.Enrichment].append(
-        {
-            "dia_source": dia_id,
-            "observation_reason": alert.get("observation_reason"),
-            "target_name": alert.get("target_name"),
-            "reliability": alert.get("diaSource", {}).get("reliability"),
-            "enriched_at": enrichment_metadata.get("enriched_at"),
-            "enriched_by": enrichment_metadata.get("enriched_by"),
-            "source_msg_id": enrichment_metadata.get("source_msg_id"),
-        }
-    )
+    if enrichment_metadata:
+        rows[m.Enrichment].append({"dia_source": dia_id, **enrichment_metadata})
     return rows
 
 
@@ -242,15 +237,22 @@ def decode_message(r, schema_cache, fields):
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
     return {
         "alert": fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema),
-        "metadata": {
-            "enriched_at": parse_optional_timestamp(fields.get(b"enriched_utc")),
-            "enriched_by": (
-                fields.get(b"enriched_by", b"").decode("utf-8") or None
-            ),
-            "source_msg_id": (
-                fields.get(b"source_msg_id", b"").decode("utf-8") or None
-            ),
-        },
+        "metadata": decode_enrichment_metadata(fields),
+    }
+
+
+def decode_enrichment_metadata(fields):
+    """Decode the structured model result stored beside the Avro payload."""
+    payload = fields.get(b"enrichment")
+    if payload is None:
+        return {}
+    result = json.loads(payload)
+    return {
+        "enricher_name": fields[b"enricher_name"].decode("utf-8"),
+        "version": fields[b"enricher_version"].decode("utf-8"),
+        "value": result.get("value"),
+        "additionals": result.get("additionals") or {},
+        "enriched_at": parse_optional_timestamp(fields.get(b"enriched_utc")),
     }
 
 

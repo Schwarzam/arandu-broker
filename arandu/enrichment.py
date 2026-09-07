@@ -1,6 +1,8 @@
-"""Helpers for enrichment plugins."""
+"""Helpers and result contract for enrichment plugins."""
 
 import re
+from dataclasses import dataclass, field
+from typing import Any
 
 from peewee import fn
 
@@ -17,6 +19,19 @@ SPECIAL_DB_TO_AVRO = {
     "absolute_magnitude": "H",
     "slope_parameter": "G",
 }
+
+
+@dataclass
+class EnrichmentResult:
+    """A model prediction and the Avro alert that continues downstream.
+
+    ``value`` and ``additionals`` are stored as JSONB, allowing enrichers to
+    evolve their output without a relational schema migration.
+    """
+
+    alert: dict[str, Any]
+    value: Any
+    additionals: dict[str, Any] = field(default_factory=dict)
 
 
 def snake_to_camel(name):

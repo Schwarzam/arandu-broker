@@ -154,7 +154,6 @@ CREATE TABLE IF NOT EXISTS arandu.mpc_orbits (
 
 CREATE TABLE IF NOT EXISTS arandu.alert (
     dia_source_id bigint PRIMARY KEY REFERENCES arandu.dia_source (dia_source_id) ON DELETE CASCADE,
-    observation_reason text,
     target_name text,
     cutout_difference text,
     cutout_science text,
@@ -175,13 +174,13 @@ CREATE TABLE IF NOT EXISTS arandu.ss_source (
 );
 
 CREATE TABLE IF NOT EXISTS arandu.enrichment (
-    dia_source_id bigint PRIMARY KEY REFERENCES arandu.alert (dia_source_id) ON DELETE CASCADE,
-    observation_reason text,
-    target_name text,
-    reliability real,
-    enriched_at timestamptz,
-    enriched_by text,
-    source_msg_id text
+    enrichment_id bigserial PRIMARY KEY,
+    dia_source_id bigint NOT NULL REFERENCES arandu.dia_source (dia_source_id) ON DELETE CASCADE,
+    enricher_name text NOT NULL,
+    version text NOT NULL,
+    value jsonb,
+    enriched_at timestamptz NOT NULL DEFAULT now(),
+    additionals jsonb NOT NULL DEFAULT '{}'::jsonb
 );
 
 CREATE INDEX IF NOT EXISTS dia_source_q3c_idx ON arandu.dia_source (q3c_ang2ipix(ra, dec));
@@ -191,3 +190,6 @@ CREATE INDEX IF NOT EXISTS dia_source_mjd_idx ON arandu.dia_source (midpoint_mjd
 CREATE INDEX IF NOT EXISTS forced_object_idx ON arandu.dia_forced_source (dia_object_id);
 CREATE INDEX IF NOT EXISTS ss_source_dia_idx ON arandu.ss_source (dia_source_id);
 CREATE INDEX IF NOT EXISTS alert_ingested_idx ON arandu.alert (ingested_at);
+CREATE INDEX IF NOT EXISTS enrichment_dia_source_idx ON arandu.enrichment (dia_source_id);
+CREATE INDEX IF NOT EXISTS enrichment_enriched_at_idx ON arandu.enrichment (enriched_at);
+CREATE INDEX IF NOT EXISTS enrichment_enricher_name_idx ON arandu.enrichment (enricher_name);

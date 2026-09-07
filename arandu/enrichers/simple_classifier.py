@@ -1,11 +1,10 @@
-"""Example enrichment plugin.
+"""Example probabilistic transient classifier."""
 
-This classifier is intentionally simple: it derives a coarse label from the
-current detection metrics and writes the result into existing alert fields so
-the downstream worker can ingest without any schema changes.
-"""
+from arandu.enrichment import EnrichmentResult
 
-import time
+
+ENRICHER_NAME = "simple-transient-classifier"
+ENRICHER_VERSION = "1.0.0"
 
 
 def enrich_alert(alert, context=None):
@@ -35,12 +34,16 @@ def enrich_alert(alert, context=None):
     else:
         label = "low_confidence_candidate"
 
-    dia_source["reliability"] = score
-
-    enriched = dict(alert)
-    enriched["diaSource"] = dia_source
-    enriched["observation_reason"] = label
-    enriched["target_name"] = (
-        f"simple-classifier:{label}:history_mode={history_mode}:history={history_count}"
+    return EnrichmentResult(
+        alert=alert,
+        value={"label": label, "score": score},
+        additionals={
+            "features": {
+                "snr": snr,
+                "psf_flux": flux,
+                "extendedness": extendedness,
+                "history_count": history_count,
+            },
+            "history_mode": history_mode,
+        },
     )
-    return enriched

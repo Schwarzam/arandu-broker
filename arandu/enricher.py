@@ -26,7 +26,7 @@ import fastavro
 import redis
 
 from arandu import db
-from arandu.enrichment import EnrichmentContext, VALID_HISTORY_MODES
+from arandu.enrichment import EnrichmentContext, EnrichmentResult, VALID_HISTORY_MODES
 from arandu import metrics
 
 STOP = False
@@ -60,7 +60,7 @@ def load_plugin(module_name):
     enrich = getattr(module, "enrich_alert", None)
     if enrich is None or not callable(enrich):
         raise TypeError(f"{module_name!r} must export callable enrich_alert(alert)")
-    return enrich
+    return module, enrich
 
 
 def call_plugin(enrich_alert, alert, context):
@@ -68,6 +68,26 @@ def call_plugin(enrich_alert, alert, context):
     if len(params) >= 2:
         return enrich_alert(alert, context)
     return enrich_alert(alert)
+
+
+def normalize_plugin_result(result):
+    """Accept the structured contract and retain compatibility with old plugins."""
+    if isinstance(result, EnrichmentResult):
+        return result
+    if isinstance(result, dict):
+        return EnrichmentResult(
+            alert=result,
+            value=None,
+            additionals={"legacy_plugin_result": True},
+        )
+    raise TypeError("enrich_alert must return EnrichmentResult or a full alert dict")
+
+
+def plugin_identity(module, module_name):
+    return (
+        getattr(module, "ENRICHER_NAME", module_name),
+        getattr(module, "ENRICHER_VERSION", "unknown"),
+    )
 
 
 def encode_avro(schema, alert):
@@ -87,7 +107,7 @@ def acknowledge_and_delete(client, stream, group, message_ids):
     return client.xdel(stream, *message_ids)
 
 
-def drain(client, schema_cache, enrich_alert, context, args, messages):
+def drain(client, schema_cache, module, enrich_alert, context, args, messages):
     ack_ids = []
     metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_seen", len(messages))
     for msg_id, fields in messages:
@@ -104,9 +124,15 @@ def drain(client, schema_cache, enrich_alert, context, args, messages):
 
         try:
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls")
-            enriched = call_plugin(enrich_alert, alert, context)
+            result = normalize_plugin_result(call_plugin(enrich_alert, alert, context))
+            enriched = result.alert
             if enriched is None:
                 raise RuntimeError("enrich_alert returned None")
+            enricher_name, version = plugin_identity(module, args.plugin)
+            enrichment_payload = json.dumps(
+                {"value": result.value, "additionals": result.additionals},
+                allow_nan=False,
+            ).encode("utf-8")
         except Exception as exc:  # noqa: BLE001
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_failed")
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
@@ -126,10 +152,9 @@ def drain(client, schema_cache, enrich_alert, context, args, messages):
                         datetime.now(timezone.utc).isoformat().encode("utf-8"),
                     ),
                     b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
-                    b"enriched_by": args.consumer.encode("utf-8"),
-                    b"source_msg_id": (
-                        msg_id if isinstance(msg_id, bytes) else str(msg_id).encode("utf-8")
-                    ),
+                    b"enricher_name": str(enricher_name).encode("utf-8"),
+                    b"enricher_version": str(version).encode("utf-8"),
+                    b"enrichment": enrichment_payload,
                     b"payload": payload,
                 },
             )
@@ -184,7 +209,7 @@ def main():
     )
     args = parser.parse_args()
 
-    enrich_alert = load_plugin(args.plugin)
+    module, enrich_alert = load_plugin(args.plugin)
     client = redis.Redis(**db.REDIS, decode_responses=False)
     client.ping()
     metrics.set_runtime(
@@ -230,7 +255,7 @@ def main():
             count=args.batch,
         )
         if claimed:
-            ack_ids = drain(client, schema_cache, enrich_alert, context, args, claimed)
+            ack_ids = drain(client, schema_cache, module, enrich_alert, context, args, claimed)
             if ack_ids:
                 deleted = acknowledge_and_delete(
                     client, args.input_stream, args.group, ack_ids
@@ -253,7 +278,7 @@ def main():
         if not resp:
             continue
         for _stream, messages in resp:
-            ack_ids = drain(client, schema_cache, enrich_alert, context, args, messages)
+            ack_ids = drain(client, schema_cache, module, enrich_alert, context, args, messages)
             if ack_ids:
                 deleted = acknowledge_and_delete(
                     client, args.input_stream, args.group, ack_ids

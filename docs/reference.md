@@ -94,8 +94,16 @@ Supported forms:
 - `enrich_alert(alert)`
 - `enrich_alert(alert, context)`
 
-The function must return a full enriched alert dict matching the existing Avro
-schema. The current example plugin is [simple_classifier.py](/home/schwarz/arandu/arandu/enrichers/simple_classifier.py:1).
+An enricher should return `EnrichmentResult(alert, value, additionals)`. The
+alert remains a full dict matching the Avro schema; `value` and `additionals`
+are persisted as JSONB with the plugin's declared name and version. This keeps
+model outputs flexible without changing the alert schema. Legacy plugins that
+return only an alert dict remain supported, but their result is recorded as a
+legacy null-valued enrichment.
+
+Available examples are [simple_classifier.py](/home/schwarz/arandu/arandu/enrichers/simple_classifier.py:1),
+[detection_quality.py](/home/schwarz/arandu/arandu/enrichers/detection_quality.py:1),
+and [lightcurve_summary.py](/home/schwarz/arandu/arandu/enrichers/lightcurve_summary.py:1).
 
 ### Enrichment context
 
@@ -139,12 +147,19 @@ The example classifier now uses the selected history source through
 Minimal example:
 
 ```python
+from arandu.enrichment import EnrichmentResult
+
+ENRICHER_NAME = "my-model"
+ENRICHER_VERSION = "1.0.0"
+
+
 def enrich_alert(alert, context):
     history = context.get_selected_history(alert, limit=20)
-
-    enriched = dict(alert)
-    enriched["observation_reason"] = f"history_rows={len(history)}"
-    return enriched
+    return EnrichmentResult(
+        alert=alert,
+        value={"class": "candidate"},
+        additionals={"history_rows": len(history)},
+    )
 ```
 
 ### Operational notes
@@ -162,7 +177,8 @@ writes to several tables.
 
 | Table | What it holds |
 |-------|---------------|
-| **`alert`** | Top-level alert record: `diaSourceId` (PK), `observation_reason`, `target_name`, the three cutout URLs (`cutoutDifference/Science/Template`, NULL if not saved), and `ingested_at`. One row per alert. |
+| **`alert`** | Top-level alert record: `diaSourceId` (PK), `target_name`, the three cutout URLs (`cutoutDifference/Science/Template`, NULL if not saved), and `ingested_at`. One row per alert. |
+| **`enrichment`** | Versioned model outputs. Each row has an `enrichment_id`, `dia_source_id`, enricher name/version, JSONB `value` and `additionals`, and `enriched_at`. A DIA source can have any number of enrichments. |
 | **`dia_source`** | Individual detection on a difference image — position (`ra`/`dec`), photometry (`psfFlux`, `snr`, …), shape moments, pixel flags, and detector metadata. Holds both the alert's current detection **and** its historical detections (`prvDiaSources`). PK `diaSourceId`. |
 | **`dia_object`** | The astronomical object a detection belongs to (`diaObjectId`, PK). Aggregated position and per-band flux summaries (mean/sigma/ndata/min/max for each of the 8 Roman filters F062…F213). |
 | **`dia_forced_source`** | Forced-photometry measurements at a `diaObject` position (flux measured whether or not there was a detection). PK `diaForcedSourceId`. Comes from `prvDiaForcedSources`. |
@@ -183,4 +199,5 @@ re-processing a redelivered message never duplicates rows.
 
 ### Indexes
 - `dia_source` / `dia_object`: **q3c** functional index on `q3c_ang2ipix(ra, dec)` for cone/positional searches.
-- `dia_source.diaObjectId`, `dia_source.midpointMjdTai`, `dia_forced_source.diaObjectId`, `ss_source.diaSourceId`, `alert.ingested_at`: plain lookup indexes.
+- `dia_source.diaObjectId`, `dia_source.midpointMjdTai`, `dia_forced_source.diaObjectId`, `ss_source.diaSourceId`, `alert.ingested_at`, and `enrichment.dia_source_id`: plain lookup indexes.
+- `enrichment.enriched_at` and `enrichment.enricher_name`: indexes for time-window and per-model queries.

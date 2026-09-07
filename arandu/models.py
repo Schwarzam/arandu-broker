@@ -11,6 +11,7 @@ q3c spatial indexes:
 """
 
 from peewee import (
+    BigAutoField,
     BigIntegerField,
     BooleanField,
     CharField,
@@ -23,6 +24,7 @@ from peewee import (
     SQL,
     TextField,
 )
+from playhouse.postgres_ext import BinaryJSONField
 
 from arandu import db
 
@@ -190,7 +192,6 @@ class Alert(BaseModel):
         backref="alert",
         on_delete="CASCADE",
     )
-    observation_reason = TextField(null=True)
     target_name = TextField(null=True)
     cutout_difference = TextField(null=True)
     cutout_science = TextField(null=True)
@@ -225,20 +226,22 @@ class SsSource(BaseModel):
 
 
 class Enrichment(BaseModel):
+    """A versioned prediction emitted by an enricher for a DIA source."""
+
+    enrichment_id = BigAutoField()
     dia_source = ForeignKeyField(
-        Alert,
-        field=Alert.dia_source,
+        DiaSource,
+        field=DiaSource.dia_source_id,
         column_name="dia_source_id",
-        primary_key=True,
-        backref="enrichment",
+        backref="enrichments",
         on_delete="CASCADE",
+        index=True,
     )
-    observation_reason = TextField(null=True)
-    target_name = TextField(null=True)
-    reliability = FloatField(null=True)
-    enriched_at = DateTimeField(null=True)
-    enriched_by = TextField(null=True)
-    source_msg_id = TextField(null=True)
+    enricher_name = TextField(index=True)
+    version = TextField()
+    value = BinaryJSONField(null=True)
+    enriched_at = DateTimeField(constraints=[SQL("DEFAULT now()")], index=True)
+    additionals = BinaryJSONField(default=dict)
 
     class Meta:
         table_name = "enrichment"
