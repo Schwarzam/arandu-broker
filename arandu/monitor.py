@@ -177,14 +177,23 @@ def gather_cutouts(cutout_dir, with_size):
 
 def gather_metrics(r):
     try:
+        plugin_prefix = f"{metrics.ENRICHER_METRICS_KEY}:plugin:"
+        plugin_metrics = {}
+        for raw_key in r.scan_iter(match=f"{plugin_prefix}*"):
+            key = _decode(raw_key)
+            plugin_metrics[key[len(plugin_prefix):]] = metrics.load_hash(r, key)
         return {
             "ok": True,
             "enricher": metrics.load_hash(r, metrics.ENRICHER_METRICS_KEY),
+            "enricher_plugins": plugin_metrics,
             "worker": metrics.load_hash(r, metrics.INGEST_METRICS_KEY),
             "speaker": metrics.load_hash(r, metrics.SPEAKER_METRICS_KEY),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc), "enricher": {}, "worker": {}, "speaker": {}}
+        return {
+            "ok": False, "error": str(exc), "enricher": {}, "enricher_plugins": {},
+            "worker": {}, "speaker": {},
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -192,6 +201,13 @@ def gather_metrics(r):
 # --------------------------------------------------------------------------- #
 def status_dot(ok):
     return Text("● up", style="bold green") if ok else Text("● down", style="bold red")
+
+
+def number(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
@@ -364,6 +380,47 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
         box=box.ROUNDED,
     )
 
+    # ---- Enricher latency ------------------------------------------------- #
+    etab = Table(box=box.SIMPLE, expand=True)
+    etab.add_column("enricher", style="cyan")
+    etab.add_column("messages", justify="right")
+    etab.add_column("batches", justify="right")
+    etab.add_column("avg/batch", justify="right")
+    etab.add_column("declared", justify="right")
+    etab.add_column("last", justify="right")
+    if metric_data["ok"]:
+        plugin_data = metric_data.get("enricher_plugins", {})
+        if plugin_data:
+            for name, data in sorted(plugin_data.items()):
+                batches = number(data.get("batches"))
+                average = number(data.get("elapsed_ms_total")) / batches if batches else 0.0
+                declared = data.get("configured_delay_ms")
+                etab.add_row(
+                    name,
+                    human(number(data.get("messages"))),
+                    human(batches),
+                    f"{average:.1f} ms",
+                    f"{number(declared):.1f} ms" if declared is not None else "remote",
+                    f"{number(data.get('last_elapsed_ms')):.1f} ms / "
+                    f"{int(number(data.get('last_batch_size')))}",
+                )
+        else:
+            etab.add_row("[dim]awaiting first enrichment batch[/]", "", "", "", "", "")
+        esub = Text(
+            "Late model stages keep raw messages pending; worker and speaker receive an "
+            "alert only after every configured enrichment stage completes.",
+            style="dim",
+        )
+    else:
+        etab.add_row("[red]metrics unavailable[/]", "", "", "", "", "")
+        esub = Text(metric_data.get("error", "unavailable"), style="red")
+    enricher_panel = Panel(
+        Group(esub, etab),
+        title="Enricher latency and batches",
+        border_style="yellow",
+        box=box.ROUNDED,
+    )
+
     header = Panel(
         Text.assemble(
             ("arandu ", "bold white"),
@@ -383,7 +440,7 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
         redis_panel,
     )
     body.add_row(pg_panel, metrics_panel)
-    body.add_row(cut_panel, Panel(Text(""), border_style="white", box=box.ROUNDED))
+    body.add_row(cut_panel, enricher_panel)
     return Group(header, body)
 
 

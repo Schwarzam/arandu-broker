@@ -1,13 +1,16 @@
-"""Example probabilistic transient classifier."""
+"""Simulated transient classifier with async and micro-batch interfaces."""
+
+import asyncio
 
 from arandu.enrichment import EnrichmentResult
 
 
 ENRICHER_NAME = "simple-transient-classifier"
-ENRICHER_VERSION = "1.0.0"
+ENRICHER_VERSION = "1.1.0"
+SIMULATED_LATENCY_SECONDS = 0.05
 
 
-def enrich_alert(alert, context=None):
+def _enrich(alert, context=None):
     dia_source = dict(alert["diaSource"])
     snr = float(dia_source.get("snr") or 0.0)
     flux = float(dia_source.get("psfFlux") or 0.0)
@@ -47,3 +50,14 @@ def enrich_alert(alert, context=None):
             "history_mode": history_mode,
         },
     )
+
+
+async def enrich_alert(alert, context=None):
+    await asyncio.sleep(SIMULATED_LATENCY_SECONDS)
+    return _enrich(alert, context)
+
+
+async def enrich_alert_batch(alerts, context=None):
+    """Model-server style batch: one latency interval for the whole request."""
+    await asyncio.sleep(SIMULATED_LATENCY_SECONDS)
+    return [_enrich(alert, context) for alert in alerts]

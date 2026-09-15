@@ -12,6 +12,15 @@ def incr(redis_client, key, field, amount=1):
     redis_client.hincrby(key, field, amount)
 
 
+def incr_float(redis_client, key, field, amount):
+    redis_client.hincrbyfloat(key, field, amount)
+
+
+def enricher_plugin_key(name):
+    """Metrics key for one community enricher (names stay human-readable)."""
+    return f"{METRICS_PREFIX}:enricher:plugin:{name}"
+
+
 def set_text(redis_client, key, field, value):
     if value is None:
         redis_client.hdel(key, field)

@@ -88,12 +88,20 @@ or a retained stream if another independent consumer needs replay access.
 
 ### Plugin contract
 
-A plugin is a Python module with a callable named `enrich_alert`.
+A community plugin is a Python module with a callable named `enrich_alert`.
 
 Supported forms:
 
 - `enrich_alert(alert)`
 - `enrich_alert(alert, context)`
+- `async def enrich_alert(...)` (the worker awaits it)
+
+For model servers that accept micro-batches, it may additionally export
+`enrich_alert_batch(alerts, context)`, either synchronous or async. It must
+return one result per input alert in the same order. The worker prefers this
+method and invokes it once per Redis `--batch`, which lets an HTTP/GPU model pay
+its request latency once rather than once per alert. Plugins without it retain
+the per-alert contract.
 
 An enricher should return `EnrichmentResult(alert, value, additionals)`. The
 alert remains a full dict matching the Avro schema; `value` and `additionals`
@@ -125,6 +133,12 @@ low-overhead default: the large alert packet is decoded once and never copied
 once per model. Scale identical pipeline workers to parallelize alerts. A
 future per-model fan-out is only needed when independent models must be scaled
 or scheduled separately.
+
+The bundled demonstration enrichers now simulate model-service latency (20 ms
+for detection quality, 50 ms for the classifier, and 80 ms for light-curve
+features) and implement the batch interface. These delays are intentionally
+small and apply once per micro-batch. Community models should replace them with
+their real inference/client latency rather than sleeping artificially.
 
 ### Enrichment context
 
@@ -183,6 +197,54 @@ def enrich_alert(alert, context):
         additionals={"history_rows": len(history)},
     )
 ```
+
+### Routing classifications to AI-scope categories
+
+The worker persists every model result, then the speaker can publish the same
+alert to one or more ADSS categories selected from its classifications. Routing
+is controlled by the broker administrator, not plugin code. Configure
+`SPEAKER_TOPIC_RULES` as JSON, mapping an enricher name to a label-to-category
+map:
+
+```bash
+export SPEAKER_TOPIC_RULES='{
+  "simple-transient-classifier": {
+    "high_confidence_transient": "rapid-high-confidence",
+    "candidate_transient": "rapid-candidates",
+    "*": "rapid-review"
+  },
+  "detection-quality": {"usable": "rapid-quality"}
+}'
+```
+
+Each matching category receives its own bulk request; matching no rule retains
+the existing `SPEAKER_CATEGORY` default. A single rule may also be a category
+string or a list of category strings. This keeps third-party/community model
+code from selecting arbitrary external topics.
+
+The installed ADSS client exposes category discovery but not category creation.
+Use [`manage_category.py`](/home/schwarz/arandu/manage_category.py:1) as the
+administrator tool to list, create, and delete AI-scope categories. It uses
+`POST /adss/v1/alerts/categories` to provision a name before enabling a rule.
+The broker deliberately does not create categories while processing alerts, so
+community model code cannot create arbitrary topics.
+
+### Slow and late enrichers
+
+The monitor's **Enricher latency and batches** panel shows per-model message
+count, batch count, measured average and last batch duration, configured demo
+delay (when the module exports `SIMULATED_LATENCY_SECONDS`), and last batch
+size. This makes both simulated and real remote-model latency visible.
+
+Today enrichment is an ordered completion barrier: a raw Redis message stays
+pending until *every* configured stage finishes and the enriched copy is
+written. The worker and speaker therefore never receive a partial alert or a
+late standalone enrichment; they wait for the complete pipeline result. A slow
+or unavailable enricher increases raw-stream pending/lag and prevents the
+worker from ACKing that alert downstream. This is safe and retryable, but it is
+not independent late-result delivery. Supporting truly late models would need
+a separate enrichment-result stream keyed by `diaSourceId`, plus an idempotent
+worker/speaker update path.
 
 ### Operational notes
 

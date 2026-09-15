@@ -13,6 +13,7 @@ Run:
 """
 
 import argparse
+import asyncio
 import importlib
 import inspect
 import io
@@ -20,6 +21,7 @@ import json
 import signal
 import socket
 import sys
+import time
 from datetime import datetime, timezone
 
 import fastavro
@@ -74,6 +76,43 @@ def call_plugin(enrich_alert, alert, context):
     return enrich_alert(alert)
 
 
+async def await_result(result):
+    """Accept both normal and async community plugin functions."""
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+async def run_plugin(module_name, module, enrich_alert, alerts, context):
+    """Run one plugin stage for a decoded Redis batch.
+
+    Community plugins can opt into ``enrich_alert_batch(alerts, context)``.
+    A batch model pays its remote/model latency once per micro-batch.  Plugins
+    without it retain the original per-alert API; async implementations are
+    awaited concurrently while synchronous ones deliberately run in-process so
+    existing database-backed plugins keep their connection semantics.
+    """
+    enrich_batch = getattr(module, "enrich_alert_batch", None)
+    if enrich_batch is not None:
+        if not callable(enrich_batch):
+            raise TypeError(f"{module_name!r}.enrich_alert_batch must be callable")
+        results = await await_result(call_plugin(enrich_batch, alerts, context))
+        results = list(results)
+        if len(results) != len(alerts):
+            raise ValueError(
+                f"{module_name!r}.enrich_alert_batch returned {len(results)} results "
+                f"for {len(alerts)} alerts"
+            )
+        return [normalize_plugin_result(result) for result in results]
+
+    calls = [call_plugin(enrich_alert, alert, context) for alert in alerts]
+    if any(inspect.isawaitable(call) for call in calls):
+        return [normalize_plugin_result(result) for result in await asyncio.gather(
+            *(await_result(call) for call in calls)
+        )]
+    return [normalize_plugin_result(result) for result in calls]
+
+
 def normalize_plugin_result(result):
     """Accept the structured contract and retain compatibility with old plugins."""
     if isinstance(result, EnrichmentResult):
@@ -94,6 +133,25 @@ def plugin_identity(module, module_name):
     )
 
 
+def record_plugin_metrics(client, module, module_name, batch_size, elapsed_seconds, failed=False):
+    """Record model-stage timing separately from queue-wide enricher totals."""
+    name, version = plugin_identity(module, module_name)
+    key = metrics.enricher_plugin_key(name)
+    elapsed_ms = elapsed_seconds * 1000
+    metrics.incr(client, key, "messages", batch_size)
+    metrics.incr(client, key, "batches")
+    metrics.incr_float(client, key, "elapsed_ms_total", elapsed_ms)
+    metrics.set_text(client, key, "last_elapsed_ms", round(elapsed_ms, 3))
+    metrics.set_text(client, key, "last_batch_size", batch_size)
+    metrics.set_text(client, key, "version", version)
+    metrics.set_text(client, key, "batch_capable", hasattr(module, "enrich_alert_batch"))
+    delay = getattr(module, "SIMULATED_LATENCY_SECONDS", None)
+    if delay is not None:
+        metrics.set_text(client, key, "configured_delay_ms", float(delay) * 1000)
+    if failed:
+        metrics.incr(client, key, "failed_batches")
+
+
 def encode_avro(schema, alert):
     buf = io.BytesIO()
     fastavro.schemaless_writer(buf, schema, alert)
@@ -112,31 +170,52 @@ def acknowledge_and_delete(client, stream, group, message_ids):
 
 
 def drain(client, schema_cache, plugins, context, args, messages):
+    """Enrich and publish a Redis batch, retaining failed entries for retry."""
     ack_ids = []
     metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_seen", len(messages))
+    decoded = []
     for msg_id, fields in messages:
         try:
             schema_key = fields[b"schema_key"].decode()
             writer_schema = get_writer_schema(client, schema_cache, schema_key)
             alert = fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema)
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "messages_decoded")
+            decoded.append((msg_id, fields, schema_key, writer_schema, alert))
         except Exception as exc:  # noqa: BLE001
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "decode_failed")
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
             print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
             continue
 
-        try:
-            enriched = alert
-            enrichments = []
-            for module_name, (module, enrich_alert) in zip(args.plugins, plugins):
-                metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls")
-                result = normalize_plugin_result(call_plugin(enrich_alert, enriched, context))
-                enriched = result.alert
-                if enriched is None:
+    if not decoded:
+        return ack_ids
+
+    try:
+        enriched_alerts = [row[4] for row in decoded]
+        enrichments_by_alert = [[] for _ in decoded]
+        for module_name, (module, enrich_alert) in zip(args.plugins, plugins):
+            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_calls", len(decoded))
+            started = time.perf_counter()
+            try:
+                results = asyncio.run(
+                    run_plugin(module_name, module, enrich_alert, enriched_alerts, context)
+                )
+            except Exception:
+                record_plugin_metrics(
+                    client, module, module_name, len(decoded), time.perf_counter() - started,
+                    failed=True,
+                )
+                raise
+            record_plugin_metrics(
+                client, module, module_name, len(decoded), time.perf_counter() - started,
+            )
+            enricher_name, version = plugin_identity(module, module_name)
+            next_alerts = []
+            for index, result in enumerate(results):
+                if result.alert is None:
                     raise RuntimeError(f"{module_name!r} returned no alert")
-                enricher_name, version = plugin_identity(module, module_name)
-                enrichments.append(
+                next_alerts.append(result.alert)
+                enrichments_by_alert[index].append(
                     {
                         "enricher_name": enricher_name,
                         "version": version,
@@ -144,17 +223,18 @@ def drain(client, schema_cache, plugins, context, args, messages):
                         "additionals": result.additionals,
                     }
                 )
-            enrichment_payload = json.dumps(
-                enrichments,
-                allow_nan=False,
-            ).encode("utf-8")
-        except Exception as exc:  # noqa: BLE001
-            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_failed")
-            metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed")
-            print(f"ERROR msg {msg_id!r}: {exc}", file=sys.stderr, flush=True)
-            continue
+            enriched_alerts = next_alerts
+    except Exception as exc:  # noqa: BLE001
+        metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "plugin_failed")
+        metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "message_failed", len(decoded))
+        print(f"ERROR enrichment batch ({len(decoded)} alerts): {exc}", file=sys.stderr, flush=True)
+        return ack_ids
 
+    for (msg_id, fields, schema_key, writer_schema, _alert), enriched, enrichments in zip(
+        decoded, enriched_alerts, enrichments_by_alert
+    ):
         try:
+            enrichment_payload = json.dumps(enrichments, allow_nan=False).encode("utf-8")
             payload = encode_avro(writer_schema, enriched)
             client.xadd(
                 args.output_stream,

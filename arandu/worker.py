@@ -274,7 +274,16 @@ def publish_alerts(r, speaker, decoded):
     metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "messages_seen", len(alerts))
     metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_attempted", len(alerts))
     try:
-        accepted = speaker.publish_batch(alerts)
+        records = [
+            {"alert": payload["alert"], "metadata": payload["metadata"]}
+            for _, payload in decoded
+        ]
+        # Retain compatibility with custom Speaker implementations while the
+        # built-in speaker uses metadata-aware category routing.
+        if hasattr(speaker, "publish_routed_batch"):
+            accepted = speaker.publish_routed_batch(records)
+        else:
+            accepted = speaker.publish_batch(alerts)
     except Exception:  # noqa: BLE001 - leave all messages pending for redelivery
         metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_failed")
         raise
@@ -283,7 +292,7 @@ def publish_alerts(r, speaker, decoded):
         r,
         metrics.SPEAKER_METRICS_KEY,
         "published_batches",
-        (len(alerts) + speaker.chunk_size - 1) // speaker.chunk_size,
+        getattr(speaker, "last_publish_batches", (len(alerts) + speaker.chunk_size - 1) // speaker.chunk_size),
     )
 
 
@@ -402,6 +411,7 @@ def main():
             password=db.SPEAKER_PASSWORD,
             source=db.SPEAKER_SOURCE,
             category=db.SPEAKER_CATEGORY,
+            topic_rules=db.SPEAKER_TOPIC_RULES,
             cutout_base_url=args.cutout_base_url,
             chunk_size=db.SPEAKER_CHUNK_SIZE,
             timeout=db.SPEAKER_TIMEOUT,

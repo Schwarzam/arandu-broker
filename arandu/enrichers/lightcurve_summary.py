@@ -1,13 +1,16 @@
-"""History-based light-curve feature enricher."""
+"""Simulated history-based light-curve model with batched inference."""
+
+import asyncio
 
 from arandu.enrichment import EnrichmentResult
 
 
 ENRICHER_NAME = "lightcurve-summary"
-ENRICHER_VERSION = "1.0.0"
+ENRICHER_VERSION = "1.1.0"
+SIMULATED_LATENCY_SECONDS = 0.08
 
 
-def enrich_alert(alert, context=None):
+def _enrich(alert, context=None):
     source = alert["diaSource"]
     history = context.get_selected_history(alert) if context is not None else []
     current_mjd = source.get("midpointMjdTai")
@@ -30,3 +33,13 @@ def enrich_alert(alert, context=None):
         value={"n_previous_detections": len(history), "baseline_days": round(baseline_days, 5)},
         additionals={"mean_previous_psf_flux": mean_previous_flux, "current_to_mean_flux_ratio": flux_ratio},
     )
+
+
+async def enrich_alert(alert, context=None):
+    await asyncio.sleep(SIMULATED_LATENCY_SECONDS)
+    return _enrich(alert, context)
+
+
+async def enrich_alert_batch(alerts, context=None):
+    await asyncio.sleep(SIMULATED_LATENCY_SECONDS)
+    return [_enrich(alert, context) for alert in alerts]

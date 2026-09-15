@@ -1,5 +1,6 @@
 """Shared config + Peewee database, loaded from the repository .env."""
 
+import json
 import os
 from pathlib import Path
 
@@ -52,6 +53,12 @@ SPEAKER_USERNAME = os.getenv("SPEAKER_USERNAME", "")
 SPEAKER_PASSWORD = os.getenv("SPEAKER_PASSWORD", "")
 SPEAKER_SOURCE = os.getenv("SPEAKER_SOURCE", "RAPID")
 SPEAKER_CATEGORY = os.getenv("SPEAKER_CATEGORY", "all")
+# Admin-owned routing policy. Keys are enricher names and values map a model
+# label (or "*") to one or more pre-created ADSS categories.  Example:
+# {"simple-transient-classifier":{"high_confidence_transient":"rapid-high"}}
+SPEAKER_TOPIC_RULES = json.loads(os.getenv("SPEAKER_TOPIC_RULES", "{}"))
+if not isinstance(SPEAKER_TOPIC_RULES, dict):
+    raise ValueError("SPEAKER_TOPIC_RULES must be a JSON object")
 SPEAKER_CHUNK_SIZE = int(os.getenv("SPEAKER_CHUNK_SIZE", "200"))
 SPEAKER_TIMEOUT = float(os.getenv("SPEAKER_TIMEOUT", "30"))
 SPEAKER_LOGIN_REFRESH_SECONDS = int(

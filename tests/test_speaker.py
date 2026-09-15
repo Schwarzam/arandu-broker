@@ -128,6 +128,38 @@ class SpeakerTests(unittest.TestCase):
         with self.assertRaises(SpeakerError):
             speaker.publish_batch([alert(1), alert(2)])
 
+    def test_routes_classifier_labels_to_admin_configured_categories(self):
+        session = Session([Response(202, {"count": 1}), Response(202, {"count": 1})])
+        speaker = Speaker(
+            "https://example.test/bulk",
+            "token",
+            category="all",
+            topic_rules={
+                "simple-transient-classifier": {
+                    "high_confidence_transient": "rapid-high-confidence",
+                    "*": "rapid-candidates",
+                },
+                "detection-quality": {"usable": "rapid-quality"},
+            },
+            session=session,
+        )
+
+        accepted = speaker.publish_routed_batch([
+            {
+                "alert": alert(1),
+                "metadata": [
+                    {"enricher_name": "simple-transient-classifier", "value": {"label": "high_confidence_transient"}},
+                    {"enricher_name": "detection-quality", "value": {"label": "usable"}},
+                ],
+            }
+        ])
+
+        self.assertEqual(accepted, 1)
+        self.assertEqual(
+            [request[1]["alerts"][0]["category"] for request in session.requests],
+            ["rapid-high-confidence", "rapid-quality"],
+        )
+
     def test_worker_acks_only_after_speaker_accepts_committed_alerts(self):
         redis_client = Redis()
         args = SimpleNamespace(save_cutouts=False, cutout_dir="", cutout_base_url="")

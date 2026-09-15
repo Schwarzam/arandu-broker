@@ -47,6 +47,10 @@ THE broker
   # and ADSS accept them.
   export SPEAKER_ENABLED=true
   export SPEAKER_CATEGORY=all  # must be an existing ADSS category
+  # Route model labels to additional, pre-created AI-scope categories.
+  export SPEAKER_TOPIC_RULES='{"simple-transient-classifier":{"high_confidence_transient":"rapid-high-confidence"}}'
+  # Provision/list those categories as an AI-scope administrator first.
+  python3 manage_category.py
   # ADSS listeners outside this machine need a publicly reachable cutout host.
   # Set this before starting the worker so published alerts carry usable URLs.
   export CUTOUT_BASE_URL=https://broker.example.org/cutouts

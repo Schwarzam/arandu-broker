@@ -94,6 +94,7 @@ class Speaker:
         password=None,
         source="RAPID",
         category="all",
+        topic_rules=None,
         cutout_base_url=None,
         chunk_size=200,
         timeout=30,
@@ -119,12 +120,14 @@ class Speaker:
         self.password = password
         self.source = source
         self.category = category
+        self.topic_rules = topic_rules or {}
         self.cutout_base_url = cutout_base_url
         self.chunk_size = chunk_size
         self.timeout = timeout
         self.login_refresh_seconds = login_refresh_seconds
         self.client_factory = client_factory
         self.clock = clock or time.monotonic
+        self.last_publish_batches = 0
         self.next_login = (
             self.clock() + login_refresh_seconds if username and password else None
         )
@@ -151,37 +154,88 @@ class Speaker:
         return True
 
     def publish_batch(self, alerts):
-        """Publish all alerts and return the number accepted by the service."""
+        """Publish all alerts to the configured default category."""
+        return self._publish_by_category({self.category: alerts})
+
+    @staticmethod
+    def _as_categories(value):
+        if isinstance(value, str):
+            return [value] if value else []
+        return [str(category) for category in value if str(category)] if value else []
+
+    def categories_for(self, enrichments):
+        """Resolve model classifications through the admin-owned topic policy.
+
+        Community enrichers only emit model results. They do not choose external
+        ADSS categories; the broker operator maps model names and labels to
+        categories, preventing an untrusted plugin from publishing elsewhere.
+        """
+        matched = []
+        for enrichment in enrichments or ():
+            rules = self.topic_rules.get(enrichment.get("enricher_name"))
+            if rules is None:
+                continue
+            if isinstance(rules, (str, list, tuple)):
+                matched.extend(self._as_categories(rules))
+                continue
+            if not isinstance(rules, dict):
+                raise SpeakerError("each SPEAKER_TOPIC_RULES entry must be a string, list, or object")
+            value = enrichment.get("value") or {}
+            label = value.get("label", value.get("class")) if isinstance(value, dict) else None
+            matched.extend(self._as_categories(rules.get(label, rules.get("*"))))
+        # Stable de-duplication protects a listener from receiving the same
+        # alert twice when more than one classifier maps to one category.
+        return list(dict.fromkeys(matched)) or [self.category]
+
+    def publish_routed_batch(self, records):
+        """Publish records to categories selected from their enrichment results.
+
+        ``records`` contains ``{"alert": ..., "metadata": [...]}`` objects.
+        A record may be delivered to several categories; all deliveries must be
+        accepted or the Redis source entries remain pending for retry.
+        """
+        grouped = {}
+        for record in records:
+            for category in self.categories_for(record.get("metadata")):
+                grouped.setdefault(category, []).append(record["alert"])
+        self._publish_by_category(grouped)
+        return len(records)
+
+    def _publish_by_category(self, grouped_alerts):
+        """POST groups of alerts, chunked separately for each ADSS category."""
         self.refresh_login_if_due()
         accepted = 0
-        for start in range(0, len(alerts), self.chunk_size):
-            chunk = alerts[start:start + self.chunk_size]
-            response = self.session.post(
-                self.endpoint,
-                json={
-                    "alerts": [
-                        record_to_payload(
-                            alert,
-                            source=self.source,
-                            category=self.category,
-                            cutout_base_url=self.cutout_base_url,
-                        )
-                        for alert in chunk
-                    ]
-                },
-                timeout=self.timeout,
-            )
-            if response.status_code != 202:
-                raise SpeakerError(
-                    f"bulk ingest returned {response.status_code}: {response.text[:300]}"
+        self.last_publish_batches = 0
+        for category, alerts in grouped_alerts.items():
+            for start in range(0, len(alerts), self.chunk_size):
+                chunk = alerts[start:start + self.chunk_size]
+                response = self.session.post(
+                    self.endpoint,
+                    json={
+                        "alerts": [
+                            record_to_payload(
+                                alert,
+                                source=self.source,
+                                category=category,
+                                cutout_base_url=self.cutout_base_url,
+                            )
+                            for alert in chunk
+                        ]
+                    },
+                    timeout=self.timeout,
                 )
-            try:
-                chunk_accepted = response.json().get("count", len(chunk))
-            except ValueError:
-                chunk_accepted = len(chunk)
-            if chunk_accepted != len(chunk):
-                raise SpeakerError(
-                    f"bulk ingest accepted {chunk_accepted}/{len(chunk)} alerts"
-                )
-            accepted += chunk_accepted
+                if response.status_code != 202:
+                    raise SpeakerError(
+                        f"bulk ingest returned {response.status_code}: {response.text[:300]}"
+                    )
+                try:
+                    chunk_accepted = response.json().get("count", len(chunk))
+                except ValueError:
+                    chunk_accepted = len(chunk)
+                if chunk_accepted != len(chunk):
+                    raise SpeakerError(
+                        f"bulk ingest accepted {chunk_accepted}/{len(chunk)} alerts"
+                    )
+                accepted += chunk_accepted
+                self.last_publish_batches += 1
         return accepted
