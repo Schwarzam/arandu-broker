@@ -7,7 +7,7 @@ from arandu.enrichment import EnrichmentResult
 
 ENRICHER_NAME = "lightcurve-summary"
 ENRICHER_VERSION = "1.1.0"
-SIMULATED_LATENCY_SECONDS = 0.08
+SIMULATED_LATENCY_SECONDS = 0.6
 
 
 def _enrich(alert, context=None):

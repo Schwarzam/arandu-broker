@@ -9,7 +9,7 @@ ENRICHER_NAME = "detection-quality"
 ENRICHER_VERSION = "1.1.0"
 # Deliberately small for local demos. A batch invocation pays this once, as a
 # real remote inference service normally would.
-SIMULATED_LATENCY_SECONDS = 0.02
+SIMULATED_LATENCY_SECONDS = 0.10
 
 
 def _enrich(alert):

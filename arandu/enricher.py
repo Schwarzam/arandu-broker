@@ -370,7 +370,31 @@ def main():
         if cursor in (b"0-0", "0-0"):
             break
 
+    # A message interrupted during a graceful/forced restart is too recent to
+    # be claimed in the startup scan. Recheck it after min_idle_ms rather than
+    # leaving it pending until another process restart.
+    reclaim_interval_seconds = max(1.0, args.min_idle_ms / 1000)
+    next_reclaim_at = time.monotonic() + reclaim_interval_seconds
     while not STOP:
+        if time.monotonic() >= next_reclaim_at:
+            _cursor, claimed, _ = client.xautoclaim(
+                args.input_stream,
+                args.group,
+                args.consumer,
+                min_idle_time=args.min_idle_ms,
+                start_id="0-0",
+                count=args.batch,
+            )
+            if claimed:
+                ack_ids = drain(client, schema_cache, plugins, context, args, claimed)
+                if ack_ids:
+                    deleted = acknowledge_and_delete(
+                        client, args.input_stream, args.group, ack_ids
+                    )
+                    total += len(ack_ids)
+                    metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "acked_messages", len(ack_ids))
+                    metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "deleted_messages", deleted)
+            next_reclaim_at = time.monotonic() + reclaim_interval_seconds
         resp = client.xreadgroup(
             args.group,
             args.consumer,

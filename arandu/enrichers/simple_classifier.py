@@ -7,7 +7,7 @@ from arandu.enrichment import EnrichmentResult
 
 ENRICHER_NAME = "simple-transient-classifier"
 ENRICHER_VERSION = "1.1.0"
-SIMULATED_LATENCY_SECONDS = 0.05
+SIMULATED_LATENCY_SECONDS = 0.2
 
 
 def _enrich(alert, context=None):

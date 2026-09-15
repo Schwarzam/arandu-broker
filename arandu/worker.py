@@ -28,6 +28,7 @@ import re
 import signal
 import socket
 import sys
+import time
 from collections import defaultdict
 from datetime import datetime
 
@@ -460,7 +461,26 @@ def main():
             break
 
     # Main consume loop: only new (never-delivered) messages.
+    reclaim_interval_seconds = max(1.0, args.min_idle_ms / 1000)
+    next_reclaim_at = time.monotonic() + reclaim_interval_seconds
     while not STOP:
+        if time.monotonic() >= next_reclaim_at:
+            _cursor, claimed, _ = r.xautoclaim(
+                args.stream,
+                args.group,
+                args.consumer,
+                min_idle_time=args.min_idle_ms,
+                start_id="0-0",
+                count=args.batch,
+            )
+            if claimed:
+                ack_ids = drain(r, schema_cache, args, claimed, speaker)
+                if ack_ids:
+                    deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
+                    total += len(ack_ids)
+                    metrics.incr(r, metrics.INGEST_METRICS_KEY, "acked_messages", len(ack_ids))
+                    metrics.incr(r, metrics.INGEST_METRICS_KEY, "deleted_messages", deleted)
+            next_reclaim_at = time.monotonic() + reclaim_interval_seconds
         resp = r.xreadgroup(
             args.group, args.consumer,
             {args.stream: ">"},
