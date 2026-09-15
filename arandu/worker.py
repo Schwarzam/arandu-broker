@@ -157,6 +157,10 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
     """Convert one decoded alert into per-table rows ready for insertion."""
     rows = defaultdict(list)
     enrichment_metadata = alert.pop("_enrichment_metadata", None) or []
+    # Internal callers such as the synthetic-data seeder can supply the
+    # original emission/ingestion instant.  This is deliberately not part of
+    # the Avro packet and is ignored by normal stream ingestion.
+    ingested_at = alert.pop("_ingested_at", None)
 
     obj = alert.get("diaObject")
     if obj is not None:
@@ -184,6 +188,8 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
         "dia_source": dia_id,
         "target_name": alert.get("target_name"),
     }
+    if ingested_at is not None:
+        alert_row["ingested_at"] = ingested_at
     for payload_field, column_field, kind in CUTOUTS:
         if save_cutouts:
             alert_row[column_field] = save_cutout(

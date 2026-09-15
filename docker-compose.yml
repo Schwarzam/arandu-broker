@@ -29,7 +29,7 @@ services:
       - "8080:80"
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./data/cutouts:/usr/share/nginx/html/cutouts:ro
+      - /home/astrodados4/arandu/data/cutouts:/usr/share/nginx/html/cutouts:ro
 
   producer:
     build: .

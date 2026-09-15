@@ -27,6 +27,11 @@ THE broker
   # 4. Produce raw alerts
   python3 -m arandu.producer --rate 5
 
+  # Or bootstrap the database with synthetic alerts distributed through the
+  # previous 30 days (no Redis worker needed).  Add --no-cutouts for a faster,
+  # metadata-only seed.
+  python3 scripts/seed_fake_data.py --days 30 --alerts-per-day 24
+
   # 5. Start one or more enrichers
   python3 -m arandu.enricher
   python3 -m arandu.enricher --consumer enricher-2
@@ -96,3 +101,14 @@ Operational rule of thumb:
 - Keep `dia_source` and `dia_object` indexed by default.
 - Add `dia_forced_source` only if you actually query it spatially, because every extra index adds insert overhead.
 - Let autovacuum handle routine cleanup, and schedule `reindex` only when index bloat becomes visible or query latency drifts.
+
+
+
+
+For fake data:
+
+  python3 scripts/seed_fake_data.py --days 30 --alerts-per-day 24
+
+  For a quick metadata-only seed:
+
+  python3 scripts/seed_fake_data.py --days 30 --alerts-per-day 24 --no-cutouts

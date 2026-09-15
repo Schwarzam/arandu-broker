@@ -309,20 +309,60 @@ def load_schema():
     return fastavro.schema.load_schema_ordered(paths)
 
 
-def make_fits_cutout_bytes(size=128):
-    data = np.random.normal(loc=0.0, scale=1.0, size=(size, size)).astype(np.float32)
-
-    cx = random.randint(size // 4, 3 * size // 4)
-    cy = random.randint(size // 4, 3 * size // 4)
-    amp = random.uniform(20.0, 200.0)
-    sigma = random.uniform(1.2, 3.0)
-
-    yy, xx = np.mgrid[0:size, 0:size]
-    data += amp * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma**2))
-
+def _fits_bytes(data, source, kind):
+    """Serialize a synthetic cutout with enough metadata to be inspectable."""
+    hdu = fits.PrimaryHDU(np.asarray(data, dtype=np.float32))
+    header = hdu.header
+    header["CUTTYPE"] = (kind, "Synthetic cutout type")
+    header["MJD-OBS"] = (source["midpointMjdTai"], "Observation MJD (TAI)")
+    header["FILTER"] = (source["band"], "Roman filter")
+    header["DIFFFLX"] = (source["psfFlux"], "Injected difference flux")
+    header["CRPIX1"] = (data.shape[1] / 2 + 0.5, "Reference pixel")
+    header["CRPIX2"] = (data.shape[0] / 2 + 0.5, "Reference pixel")
+    header["CRVAL1"] = (source["ra"], "Reference RA [deg]")
+    header["CRVAL2"] = (source["dec"], "Reference Dec [deg]")
+    header["CTYPE1"] = "RA---TAN"
+    header["CTYPE2"] = "DEC--TAN"
+    header["CDELT1"] = -0.0000305556  # 0.11 arcsec/pixel
+    header["CDELT2"] = 0.0000305556
     buf = io.BytesIO()
-    fits.PrimaryHDU(data).writeto(buf)
+    hdu.writeto(buf)
     return buf.getvalue()
+
+
+def make_fits_cutouts(source, size=128):
+    """Make mutually consistent template, science, and difference FITS images.
+
+    The template contains a persistent source and a faint host.  The science
+    image adds the transient difference flux, and the difference image is
+    exactly ``science - template``.  All three use the same WCS and source
+    pixel location.
+    """
+    yy, xx = np.mgrid[0:size, 0:size]
+    cx = size / 2 + random.uniform(-4.0, 4.0)
+    cy = size / 2 + random.uniform(-4.0, 4.0)
+    sigma = random.uniform(1.3, 2.2)
+    psf = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma**2))
+    psf /= psf.sum()
+
+    # Values in the catalog are fluxes; these image amplitudes use the same
+    # relative scale while remaining pleasant to display in a FITS viewer.
+    template_flux = max(300.0, float(source["psfFlux"]) * random.uniform(0.4, 1.2))
+    difference_flux = float(source["psfFlux"])
+    host = 120.0 * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * 7.0**2))
+    template = 1_000.0 + host + template_flux * psf
+    difference = difference_flux * psf + np.random.normal(0.0, 3.0, (size, size))
+    science = template + difference
+
+    source["templateFlux"] = float(template_flux)
+    source["scienceFlux"] = float(template_flux + difference_flux)
+    source["templateFluxErr"] = float(max(1.0, math.sqrt(template_flux)))
+    source["scienceFluxErr"] = float(max(1.0, math.sqrt(template_flux + difference_flux)))
+    return (
+        _fits_bytes(difference, source, "DIFFERENCE"),
+        _fits_bytes(science, source, "SCIENCE"),
+        _fits_bytes(template, source, "TEMPLATE"),
+    )
 
 
 def mjd_now():
@@ -330,13 +370,22 @@ def mjd_now():
     return unix / 86400.0 + 40587.0
 
 
-def make_dia_source(alert_id, object_id=None):
-    band = random.choice(ROMAN_FILTERS)
-    flux = 10 ** random.uniform(2.0, 4.2)
-    flux_err = flux / random.uniform(5.0, 80.0)
+def make_dia_source(
+    alert_id,
+    object_id=None,
+    *,
+    mjd=None,
+    ra=None,
+    dec=None,
+    band=None,
+    flux=None,
+):
+    band = band or random.choice(ROMAN_FILTERS)
+    flux = float(flux if flux is not None else 10 ** random.uniform(2.0, 4.2))
+    flux_err = max(3.0, math.sqrt(abs(flux)) * random.uniform(0.8, 1.3))
     snr = flux / flux_err
-    ra = random.uniform(0.0, 360.0)
-    dec = random.uniform(-60.0, 20.0)
+    ra = random.uniform(0.0, 360.0) if ra is None else ra
+    dec = random.uniform(-60.0, 20.0) if dec is None else dec
     sca = random.randint(1, 18)
     expid = alert_id // 1_000_000
 
@@ -347,7 +396,7 @@ def make_dia_source(alert_id, object_id=None):
         "diaObjectId": object_id,
         "ssObjectId": None,
         "parentDiaSourceId": None,
-        "midpointMjdTai": float(mjd_now()),
+        "midpointMjdTai": float(mjd_now() if mjd is None else mjd),
         "ra": float(ra),
         "dec": float(dec),
         "raErr": random.uniform(1e-7, 5e-6),
@@ -407,53 +456,94 @@ def make_dia_source(alert_id, object_id=None):
     }
 
 
-def make_dia_object(object_id, ra, dec, current_mjd):
+def make_dia_object(object_id, ra, dec, sources):
+    """Summarize the generated light curve in the DiaObject band fields."""
+    current_mjd = max(row["midpointMjdTai"] for row in sources)
     obj = {
         "diaObjectId": int(object_id),
         "ra": float(ra),
         "dec": float(dec),
         "raErr": None,
         "decErr": None,
-        "nDiaSources": random.randint(1, 500),
-        "firstDiaSourceMjdTai": current_mjd - random.uniform(1.0, 365.0),
+        "nDiaSources": len(sources),
+        "firstDiaSourceMjdTai": min(row["midpointMjdTai"] for row in sources),
         "lastDiaSourceMjdTai": current_mjd,
         "validityStartMjdTai": current_mjd,
     }
 
     for band in ROMAN_FILTERS:
-        n = random.randint(0, 80)
-        if n == 0:
+        fluxes = [row["psfFlux"] for row in sources if row["band"] == band]
+        if not fluxes:
             obj[f"{band}PsfFluxMean"] = None
             obj[f"{band}PsfFluxSigma"] = None
             obj[f"{band}PsfFluxNdata"] = None
             obj[f"{band}PsfFluxMin"] = None
             obj[f"{band}PsfFluxMax"] = None
         else:
-            mean = 10 ** random.uniform(2.0, 4.0)
-            sigma = mean * random.uniform(0.05, 0.5)
+            n = len(fluxes)
+            mean = float(np.mean(fluxes))
+            sigma = float(np.std(fluxes))
             obj[f"{band}PsfFluxMean"] = float(mean)
             obj[f"{band}PsfFluxSigma"] = float(sigma)
             obj[f"{band}PsfFluxNdata"] = int(n)
-            obj[f"{band}PsfFluxMin"] = float(max(0.1, mean - 2 * sigma))
-            obj[f"{band}PsfFluxMax"] = float(mean + 2 * sigma)
+            obj[f"{band}PsfFluxMin"] = float(min(fluxes))
+            obj[f"{band}PsfFluxMax"] = float(max(fluxes))
 
     return obj
 
 
-def make_alert(alert_id, include_history=True, include_object=True, include_cutouts=True):
+def _lightcurve_flux(mjd, profile, band):
+    """Positive transient-like flux: baseline plus a Gaussian outburst."""
+    band_scale = profile["band_scales"][band]
+    phase = (mjd - profile["peak_mjd"]) / profile["width_days"]
+    return band_scale * (profile["baseline"] + profile["amplitude"] * math.exp(-0.5 * phase**2))
+
+
+def _lightcurve_profile(current_mjd):
+    return {
+        "baseline": 10 ** random.uniform(1.7, 2.7),
+        "amplitude": 10 ** random.uniform(3.0, 4.3),
+        "peak_mjd": current_mjd - random.uniform(-3.0, 35.0),
+        "width_days": random.uniform(4.0, 20.0),
+        "band_scales": {band: random.uniform(0.75, 1.25) for band in ROMAN_FILTERS},
+    }
+
+
+def make_alert(
+    alert_id,
+    include_history=True,
+    include_object=True,
+    include_cutouts=True,
+    observation_mjd=None,
+):
     object_id = random.randint(10_000_000, 99_999_999) if include_object else None
-    dia_source = make_dia_source(alert_id, object_id=object_id)
+    current_mjd = mjd_now() if observation_mjd is None else float(observation_mjd)
+    profile = _lightcurve_profile(current_mjd)
+    ra = random.uniform(0.0, 360.0)
+    dec = random.uniform(-60.0, 20.0)
+    band = random.choice(ROMAN_FILTERS)
+    dia_source = make_dia_source(
+        alert_id, object_id=object_id, mjd=current_mjd, ra=ra, dec=dec, band=band,
+        flux=_lightcurve_flux(current_mjd, profile, band),
+    )
 
     prv_sources = None
     if include_history and object_id is not None:
-        n_prev = random.randint(0, 30)
+        n_prev = random.randint(6, 30)
+        previous_mjds = sorted(current_mjd - random.uniform(0.25, 120.0) for _ in range(n_prev))
         prv_sources = []
-        for i in range(n_prev):
+        for i, previous_mjd in enumerate(previous_mjds):
             prev_id = object_id * 1_000 + i
-            prev = make_dia_source(prev_id, object_id=object_id)
-            prev["ra"] = dia_source["ra"] + random.uniform(-1e-5, 1e-5)
-            prev["dec"] = dia_source["dec"] + random.uniform(-1e-5, 1e-5)
-            prev["midpointMjdTai"] = dia_source["midpointMjdTai"] - random.uniform(1.0, 365.0)
+            previous_band = random.choice(ROMAN_FILTERS)
+            prev = make_dia_source(
+                prev_id,
+                object_id=object_id,
+                mjd=previous_mjd,
+                ra=ra + random.uniform(-1e-5, 1e-5),
+                dec=dec + random.uniform(-1e-5, 1e-5),
+                band=previous_band,
+                flux=_lightcurve_flux(previous_mjd, profile, previous_band),
+            )
             prv_sources.append(prev)
         if not prv_sources:
             prv_sources = None
@@ -464,13 +554,11 @@ def make_alert(alert_id, include_history=True, include_object=True, include_cuto
             object_id=object_id,
             ra=dia_source["ra"],
             dec=dia_source["dec"],
-            current_mjd=dia_source["midpointMjdTai"],
+            sources=prv_sources + [dia_source],
         )
 
     if include_cutouts:
-        cutout_difference = make_fits_cutout_bytes(128)
-        cutout_science = make_fits_cutout_bytes(128)
-        cutout_template = make_fits_cutout_bytes(128)
+        cutout_difference, cutout_science, cutout_template = make_fits_cutouts(dia_source, 128)
     else:
         cutout_difference = None
         cutout_science = None

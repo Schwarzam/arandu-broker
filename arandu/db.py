@@ -35,7 +35,7 @@ REDIS_STREAM = REDIS_RAW_STREAM
 REDIS_GROUP = REDIS_INGEST_GROUP
 
 # Cutouts: written to disk under CUTOUT_DIR, served by nginx at CUTOUT_BASE_URL.
-CUTOUT_DIR = os.getenv("CUTOUT_DIR", str(ROOT / "data" / "cutouts"))
+CUTOUT_DIR = os.getenv("CUTOUT_DIR", "/home/astrodados4/arandu/data/cutouts")
 CUTOUT_BASE_URL = os.getenv("CUTOUT_BASE_URL", "http://localhost:8080/cutouts")
 SAVE_CUTOUTS = os.getenv("SAVE_CUTOUTS", "true").lower() in ("1", "true", "yes", "on")
 
