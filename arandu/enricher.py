@@ -17,7 +17,9 @@ import asyncio
 import importlib
 import inspect
 import io
+import os
 import json
+import logging
 import signal
 import socket
 import sys
@@ -30,6 +32,7 @@ import redis
 from arandu import db
 from arandu.enrichment import EnrichmentContext, EnrichmentResult, VALID_HISTORY_MODES
 from arandu import metrics
+from arandu.schema_registry import get_writer_schema
 
 STOP = False
 
@@ -46,15 +49,6 @@ def handle_stop(signum, frame):
 
 signal.signal(signal.SIGINT, handle_stop)
 signal.signal(signal.SIGTERM, handle_stop)
-
-
-def get_writer_schema(client, cache, schema_key):
-    if schema_key not in cache:
-        raw = client.get(schema_key)
-        if raw is None:
-            raise RuntimeError(f"Avro schema not found at Redis key {schema_key!r}")
-        cache[schema_key] = json.loads(raw)
-    return cache[schema_key]
 
 
 def load_plugin(module_name):
@@ -261,6 +255,10 @@ def drain(client, schema_cache, plugins, context, args, messages):
 
 
 def main():
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--consumer",

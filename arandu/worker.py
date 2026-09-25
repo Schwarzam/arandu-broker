@@ -23,6 +23,7 @@ Run:
 import argparse
 import io
 import json
+import logging
 import os
 import re
 import signal
@@ -38,6 +39,7 @@ import redis
 from arandu import db
 from arandu import metrics
 from arandu import models as m
+from arandu.schema_registry import get_writer_schema
 from arandu.speaker import Speaker
 
 STOP = False
@@ -230,16 +232,6 @@ def ingest_alert(alert, save_cutouts, cutout_dir, cutout_base_url):
     ingest_batch([alert], save_cutouts, cutout_dir, cutout_base_url)
 
 
-def get_writer_schema(r, cache, schema_key):
-    """Fetch (and cache) the Avro writer schema the producer stored in Redis."""
-    if schema_key not in cache:
-        raw = r.get(schema_key)
-        if raw is None:
-            raise RuntimeError(f"Avro schema not found at Redis key {schema_key!r}")
-        cache[schema_key] = json.loads(raw)
-    return cache[schema_key]
-
-
 def decode_message(r, schema_cache, fields):
     schema_key = fields[b"schema_key"].decode()
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
@@ -354,6 +346,10 @@ def drain(r, schema_cache, args, messages, speaker=None):
 
 
 def main():
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--consumer",

@@ -73,8 +73,8 @@ services:
     depends_on:
       - redis
     volumes:
-      - .:/app:ro
+      - .:/app
       #- /home/astrodados4/arandu/data:/home/astrodados4/arandu/data
-    command: python3 -m arandu.monitor --disk
+    command: python3 -m arandu.monitor --interval 30 --history-file /app/data/monitor-history.jsonl
     stdin_open: true
     tty: true

@@ -1,5 +1,7 @@
 """Shared Redis metrics helpers for pipeline workers."""
 
+from datetime import datetime, timezone
+
 from arandu import db
 
 METRICS_PREFIX = "arandu:metrics"
@@ -34,6 +36,7 @@ def set_runtime(redis_client, key, *, consumer=None, stream=None, group=None):
     set_text(redis_client, key, "consumer", consumer)
     set_text(redis_client, key, "stream", stream)
     set_text(redis_client, key, "group", group)
+    set_text(redis_client, key, "started_at", datetime.now(timezone.utc).isoformat())
 
 
 def load_hash(redis_client, key):

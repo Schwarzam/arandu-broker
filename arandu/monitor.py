@@ -10,7 +10,7 @@ Refreshes in place and shows:
 Everything is read using the shared config in db.py (.env).
 
 Run:
-    python3 -m arandu.monitor                 # live dashboard, refresh every 1s
+    python3 -m arandu.monitor                 # live dashboard, refresh every 5s
     python3 -m arandu.monitor --interval 2    # slower refresh
     python3 -m arandu.monitor --once          # single snapshot, then exit
     python3 -m arandu.monitor --exact         # exact SELECT count(*) (slower, precise)
@@ -18,9 +18,11 @@ Run:
 """
 
 import argparse
+import json
 import os
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 
 import redis
 from rich import box
@@ -87,15 +89,20 @@ def _decode(v):
     return v.decode() if isinstance(v, (bytes, bytearray)) else v
 
 
-def gather_redis(r, stream):
+def gather_redis(r, stream, entries_added=None):
     # The client reads bytes (decode_responses=False) because XINFO STREAM
     # echoes the stream's first/last entries, which contain the binary Avro
     # payload and cannot be UTF-8 decoded.
     d = {"ok": False, "length": 0, "entries_added": 0, "groups": []}
     try:
         d["length"] = r.xlen(stream)
-        info = r.xinfo_stream(stream)
-        d["entries_added"] = _g(info, "entries-added") or _g(info, "length") or 0
+        # XINFO STREAM returns the first and last entry, including the large
+        # binary Avro payloads.  Reuse a sampled value between calls so a live
+        # monitor does not repeatedly transfer cutouts from Redis.
+        if entries_added is None:
+            info = r.xinfo_stream(stream)
+            entries_added = _g(info, "entries-added") or _g(info, "length") or 0
+        d["entries_added"] = entries_added
         try:
             groups = r.xinfo_groups(stream)
         except redis.ResponseError:
@@ -208,6 +215,17 @@ def number(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def uptime_since(value, now):
+    """Format a component's current-process uptime from its metric timestamp."""
+    if not value:
+        return None
+    try:
+        started = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    return f"up {max(0, now - started):.0f}s"
 
 
 def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
@@ -357,6 +375,9 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
                 detail.append(f"batches={data['published_batches']}")
             if name == "speaker":
                 detail.append(f"enabled={data.get('enabled', 'false')}")
+            uptime = uptime_since(data.get("started_at"), now)
+            if uptime:
+                detail.append(uptime)
             mtab.add_row(
                 name,
                 human(int(data.get("messages_seen", 0))),
@@ -447,7 +468,11 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
 # --------------------------------------------------------------------------- #
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--interval", type=float, default=5.0)
+    parser.add_argument(
+        "--stream-info-interval", type=float, default=300.0,
+        help="Seconds between expensive Redis stream metadata reads (default: 300)",
+    )
     parser.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     parser.add_argument("--exact", action="store_true", help="Exact count(*) instead of estimate")
     parser.add_argument("--disk", action="store_true", help="Walk cutout dir for total size")
@@ -455,6 +480,14 @@ def main():
     parser.add_argument("--raw-stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--ingest-stream", default=db.REDIS_ENRICHED_STREAM)
     parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)
+    parser.add_argument(
+        "--history-file",
+        help="Append monitor snapshots as JSON Lines (for example data/monitor-history.jsonl)",
+    )
+    parser.add_argument(
+        "--history-interval", type=float, default=60.0,
+        help="Seconds between saved snapshots (default: 60)",
+    )
     args = parser.parse_args()
 
     cfg = {
@@ -470,14 +503,53 @@ def main():
 
     state = {"start": time.time(), "prev": {}, "peak_ingest": 0.0, "start_ingested": None}
 
+    if args.history_interval <= 0 or args.stream_info_interval <= 0:
+        parser.error("--history-interval and --stream-info-interval must be positive")
+
+    def save_history(now, raw_rd, ingest_rd, pg, ct, metric_data):
+        if not args.history_file:
+            return
+        parent = os.path.dirname(args.history_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        record = {
+            "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            "monitor_uptime_seconds": round(now - state["start"], 3),
+            "raw_stream": raw_rd,
+            "ingest_stream": ingest_rd,
+            "postgres": pg,
+            "cutouts": ct,
+            "metrics": metric_data,
+        }
+        with open(args.history_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str, separators=(",", ":")) + "\n")
+
     def snapshot():
         now = time.time()
-        raw_rd = gather_redis(r, args.raw_stream)
-        ingest_rd = gather_redis(r, args.ingest_stream)
+        refresh_stream_info = now >= snapshot.next_stream_info_at
+        raw_rd = gather_redis(
+            r, args.raw_stream,
+            None if refresh_stream_info else snapshot.entries_added.get(args.raw_stream),
+        )
+        ingest_rd = gather_redis(
+            r, args.ingest_stream,
+            None if refresh_stream_info else snapshot.entries_added.get(args.ingest_stream),
+        )
+        snapshot.entries_added[args.raw_stream] = raw_rd["entries_added"]
+        snapshot.entries_added[args.ingest_stream] = ingest_rd["entries_added"]
+        if refresh_stream_info:
+            snapshot.next_stream_info_at = now + args.stream_info_interval
         pg = gather_pg(database, args.schema, args.exact)
         ct = gather_cutouts(args.cutout_dir, args.disk)
         metric_data = gather_metrics(r)
+        if now >= snapshot.next_history_at:
+            save_history(now, raw_rd, ingest_rd, pg, ct, metric_data)
+            snapshot.next_history_at = now + args.history_interval
         return render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now)
+
+    snapshot.next_history_at = 0
+    snapshot.next_stream_info_at = 0
+    snapshot.entries_added = {}
 
     if args.once:
         console.print(snapshot())

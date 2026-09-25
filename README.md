@@ -21,6 +21,8 @@ Follow service logs or open the dashboard:
 ```bash
 docker compose logs -f enricher worker
 docker compose run --rm monitor
+
+docker compose run --rm monitor python3 -m arandu.monitor --once
 ```
 
 The configured default enrichment pipeline is read from `ENRICHER_PLUGINS` in
@@ -60,8 +62,13 @@ entries.
 4. Confirm the raw-stream pending count returns to zero and watch model timing:
 
    ```bash
-   docker compose run --rm monitor --once
-   ```
+
+```
+
+The monitor saves one JSON snapshot per minute to `data/monitor-history.jsonl`.
+Each line includes the displayed Redis, Postgres, cutout, and worker metrics,
+plus the monitor uptime. It samples expensive Redis stream metadata every five
+minutes; use `--history-interval` or `--stream-info-interval` to change that.
 
 Use a stop timeout longer than the slowest real model batch. If a container is
 forced down before it finishes, Redis does not lose the alert: it remains a
@@ -139,7 +146,7 @@ Example
   4. Confirm it is running:
 
   docker compose logs -f worker
-  docker compose run --rm monitor --once
+docker compose run --rm monitor python3 -m arandu.monitor --once
 
   Other useful mappings:
 
