@@ -13,7 +13,7 @@ database schema once:
 ```bash
 docker compose build
 docker compose run --rm db-init
-docker compose up -d redis nginx producer enricher worker
+docker compose up -d redis producer enricher worker
 ```
 
 Follow service logs or open the dashboard:
@@ -107,3 +107,51 @@ docker compose run --rm db-init python3 scripts/manage_q3c_indexes.py create
 # Synthetic historical data; add --no-cutouts for metadata only
 docker compose run --rm --no-deps producer python3 scripts/seed_fake_data.py --days 30 --alerts-per-day 24
 ```
+
+
+
+
+
+
+Example
+
+• Example: route high-confidence classifier results to a new rapid-high-confidence category.
+
+  1. Create the category interactively:
+
+  docker compose run --rm --no-deps enricher python3 manage_category.py
+
+  Choose c, then enter:
+
+  Name: rapid-high-confidence
+  Description: High-confidence transient candidates from RAPID
+
+  2. In .env, set:
+
+  SPEAKER_ENABLED=true
+  SPEAKER_CATEGORY=all
+  SPEAKER_TOPIC_RULES={"simple-transient-classifier":{"high_confidence_transient":"rapid-high-confidence"}}
+
+  3. Reload only the worker—the enricher does not need a restart for this routing change:
+
+  docker compose up -d --no-deps --force-recreate worker
+
+  4. Confirm it is running:
+
+  docker compose logs -f worker
+  docker compose run --rm monitor --once
+
+  Other useful mappings:
+
+  # Every classifier result not explicitly listed:
+  SPEAKER_TOPIC_RULES={"simple-transient-classifier":{"*":"rapid-candidates"}}
+
+  # Low-confidence candidates:
+  SPEAKER_TOPIC_RULES={"simple-transient-classifier":{"low_confidence_candidate":"rapid-review"}}
+
+  # Detection-quality results:
+  SPEAKER_TOPIC_RULES={"detection-quality":{"usable":"rapid-usable","review":"rapid-review","reject":"rapid-rejected"}}
+
+  Create every referenced category first. An alert can be sent to multiple categories by mapping multiple enrichers; use a JSON list for one result:
+
+  SPEAKER_TOPIC_RULES={"simple-transient-classifier":{"high_confidence_transient":["rapid-high-confidence","rapid-followup"]}}
