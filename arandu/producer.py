@@ -63,22 +63,48 @@ def _field_get(fields, key):
     return fields.get(key.encode("utf-8"))
 
 
+def database_last_dia_source_id():
+    """Return the latest committed alert ID, or None when Postgres is unavailable."""
+    was_closed = db.database.is_closed()
+    try:
+        db.database.connect(reuse_if_open=True)
+        cursor = db.database.execute_sql(
+            f'SELECT MAX(dia_source_id) FROM "{db.SCHEMA}"."alert"'
+        )
+        value = cursor.fetchone()[0]
+        return int(value) if value is not None else None
+    except Exception:  # The standalone producer may be intentionally DB-free.
+        return None
+    finally:
+        if was_closed and not db.database.is_closed():
+            db.database.close()
+
+
 def resolve_start_id(client, stream, requested_start_id):
     """Pick the first diaSourceId for this run.
 
-    Explicit --start-id wins. Otherwise, resume after the newest diaSourceId
-    already present in the target stream, falling back to the historical seed
-    when the stream is empty.
+    Explicit --start-id wins. Otherwise, resume after the highest ID in either
+    the Redis work queue or committed Postgres alerts. Redis entries are
+    deleted after processing, so it cannot be the sole resume source.
     """
     if requested_start_id is not None:
         return requested_start_id, "cli"
 
+    candidates = []
     latest = client.xrevrange(stream, count=1)
     if latest:
         _msg_id, fields = latest[0]
         raw_dia_source_id = _field_get(fields, "diaSourceId")
         if raw_dia_source_id is not None:
-            return int(raw_dia_source_id) + 1, "stream"
+            candidates.append((int(raw_dia_source_id), "stream"))
+
+    database_id = database_last_dia_source_id()
+    if database_id is not None:
+        candidates.append((database_id, "database"))
+
+    if candidates:
+        latest_id, source = max(candidates)
+        return latest_id + 1, source
 
     return DEFAULT_START_ID, "default"
 

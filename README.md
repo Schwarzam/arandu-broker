@@ -23,6 +23,9 @@ docker compose logs -f enricher worker
 docker compose run --rm monitor
 
 docker compose run --rm monitor python3 -m arandu.monitor --once
+
+# to remove old monitor containers, if any
+docker ps -aq --filter "name=arandu-monitor-run-" | xargs -r docker rm -f
 ```
 
 The configured default enrichment pipeline is read from `ENRICHER_PLUGINS` in
