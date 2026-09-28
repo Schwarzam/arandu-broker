@@ -89,6 +89,23 @@ class SpeakerTests(unittest.TestCase):
 
         self.assertEqual(session.headers["Authorization"], "Bearer refreshed-token")
 
+    def test_speaker_relogs_in_and_retries_an_unexpected_401_once(self):
+        tokens = iter(["first-token", "replacement-token"])
+
+        class Client:
+            def __init__(self, **kwargs):
+                self.auth = SimpleNamespace(token=next(tokens))
+
+        session = Session([Response(401, text="expired"), Response(202, {"count": 1})])
+        speaker = Speaker(
+            "https://example.test/bulk", base_url="https://example.test",
+            username="user", password="password", session=session, client_factory=Client,
+        )
+
+        self.assertEqual(speaker.publish_batch([alert(1)]), 1)
+        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(session.headers["Authorization"], "Bearer replacement-token")
+
     def test_payload_uses_stable_alert_id_and_ab_magnitude(self):
         payload = record_to_payload(alert(42), source="RAPID", category="all")
 

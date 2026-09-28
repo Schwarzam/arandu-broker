@@ -63,6 +63,20 @@ services:
       - /home/astrodados4/arandu/data/cutouts:/home/astrodados4/arandu/data/cutouts
     command: python3 -m arandu.worker
 
+  speaker:
+    build: .
+    profiles: ["speaker"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.speaker_worker
+
   monitor:
     build: .
     profiles: ["monitor"]

@@ -13,13 +13,13 @@ database schema once:
 ```bash
 docker compose build
 docker compose run --rm db-init
-docker compose up -d redis producer enricher worker
+docker compose up -d redis producer enricher worker speaker
 ```
 
 Follow service logs or open the dashboard:
 
 ```bash
-docker compose logs -f enricher worker
+docker compose logs -f enricher worker speaker
 docker compose run --rm monitor
 
 docker compose run --rm monitor python3 -m arandu.monitor --once
@@ -72,6 +72,20 @@ The monitor saves one JSON snapshot per minute to `data/monitor-history.jsonl`.
 Each line includes the displayed Redis, Postgres, cutout, and worker metrics,
 plus the monitor uptime. It samples expensive Redis stream metadata every five
 minutes; use `--history-interval` or `--stream-info-interval` to change that.
+
+## Delivery recovery
+
+Database ingestion and external AI-Scope delivery use separate Redis consumer
+groups. The worker commits the alert to Postgres, copies it to
+`rapid:alerts:delivery`, then ACKs the ingestion stream. If AI-Scope is down,
+only the delivery queue grows; ingestion continues normally. The `speaker`
+service retries pending delivery messages after `SPEAKER_MIN_IDLE_MS` (60 s by
+default). A rejected `401` triggers one immediate ADSS re-login and retry.
+
+After deploying this version, existing pending entries in `db_ingest` are
+automatically copied into the delivery queue and ACKed as the worker reclaims
+them. Final delivery is at-least-once; AI-Scope must de-duplicate on the stable
+`alert_id` field.
 
 Use a stop timeout longer than the slowest real model batch. If a container is
 forced down before it finishes, Redis does not lose the alert: it remains a

@@ -228,7 +228,7 @@ def uptime_since(value, now):
     return f"up {max(0, now - started):.0f}s"
 
 
-def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
+def render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now):
     elapsed = max(1e-9, now - state["start"])
 
     produced = raw_rd.get("entries_added", 0)
@@ -242,6 +242,7 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
         state["peak_ingest"] = ing_rate
     avg_ingest = (ingested - state["start_ingested"]) / elapsed
     pending_total = sum(g.get("pending", 0) for g in ingest_rd.get("groups", []))
+    delivery_pending = sum(g.get("pending", 0) for g in delivery_rd.get("groups", []))
     lag_values = [g.get("lag") for g in ingest_rd.get("groups", []) if g.get("lag") is not None]
     live_lag = max(lag_values) if lag_values else 0
     deficit = max(0, produced - ingested)
@@ -260,6 +261,7 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
     deficit_style = "green" if deficit == 0 else ("yellow" if deficit < 1000 else "red")
     pipe.add_row("redis lag", f"[{lag_style}]{human(live_lag)}[/]")
     pipe.add_row("unacked (pending)", human(pending_total))
+    pipe.add_row("delivery pending", human(delivery_pending))
     pipe.add_row("lifetime deficit", f"[{deficit_style}]{human(deficit)}[/]")
 
     # ---- Redis ------------------------------------------------------------- #
@@ -282,7 +284,9 @@ def render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now):
             rtab.add_row("[dim]no consumer groups yet[/]", "", "", "")
         rsub = Text(
             f"stream={cfg['ingest_stream']}   length={human(ingest_rd['length'])}   "
-            f"entries_added={human(ingest_rd['entries_added'])}",
+            f"entries_added={human(ingest_rd['entries_added'])}\n"
+            f"delivery={cfg['delivery_stream']}   length={human(delivery_rd['length'])}   "
+            f"pending={human(delivery_pending)}",
             style="dim",
         )
     else:
@@ -479,6 +483,7 @@ def main():
     parser.add_argument("--schema", default=db.SCHEMA)
     parser.add_argument("--raw-stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--ingest-stream", default=db.REDIS_ENRICHED_STREAM)
+    parser.add_argument("--delivery-stream", default=db.REDIS_DELIVERY_STREAM)
     parser.add_argument("--cutout-dir", default=db.CUTOUT_DIR)
     parser.add_argument(
         "--history-file",
@@ -494,6 +499,7 @@ def main():
         "schema": args.schema,
         "raw_stream": args.raw_stream,
         "ingest_stream": args.ingest_stream,
+        "delivery_stream": args.delivery_stream,
         "exact": args.exact,
     }
     console = Console()
@@ -506,7 +512,7 @@ def main():
     if args.history_interval <= 0 or args.stream_info_interval <= 0:
         parser.error("--history-interval and --stream-info-interval must be positive")
 
-    def save_history(now, raw_rd, ingest_rd, pg, ct, metric_data):
+    def save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data):
         if not args.history_file:
             return
         parent = os.path.dirname(args.history_file)
@@ -517,6 +523,7 @@ def main():
             "monitor_uptime_seconds": round(now - state["start"], 3),
             "raw_stream": raw_rd,
             "ingest_stream": ingest_rd,
+            "delivery_stream": delivery_rd,
             "postgres": pg,
             "cutouts": ct,
             "metrics": metric_data,
@@ -535,17 +542,22 @@ def main():
             r, args.ingest_stream,
             None if refresh_stream_info else snapshot.entries_added.get(args.ingest_stream),
         )
+        delivery_rd = gather_redis(
+            r, args.delivery_stream,
+            None if refresh_stream_info else snapshot.entries_added.get(args.delivery_stream),
+        )
         snapshot.entries_added[args.raw_stream] = raw_rd["entries_added"]
         snapshot.entries_added[args.ingest_stream] = ingest_rd["entries_added"]
+        snapshot.entries_added[args.delivery_stream] = delivery_rd["entries_added"]
         if refresh_stream_info:
             snapshot.next_stream_info_at = now + args.stream_info_interval
         pg = gather_pg(database, args.schema, args.exact)
         ct = gather_cutouts(args.cutout_dir, args.disk)
         metric_data = gather_metrics(r)
         if now >= snapshot.next_history_at:
-            save_history(now, raw_rd, ingest_rd, pg, ct, metric_data)
+            save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data)
             snapshot.next_history_at = now + args.history_interval
-        return render(state, raw_rd, ingest_rd, pg, ct, metric_data, cfg, now)
+        return render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now)
 
     snapshot.next_history_at = 0
     snapshot.next_stream_info_at = 0

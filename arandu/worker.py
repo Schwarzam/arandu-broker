@@ -40,7 +40,6 @@ from arandu import db
 from arandu import metrics
 from arandu import models as m
 from arandu.schema_registry import get_writer_schema
-from arandu.speaker import Speaker
 
 STOP = False
 
@@ -289,7 +288,19 @@ def publish_alerts(r, speaker, decoded):
     )
 
 
-def drain(r, schema_cache, args, messages, speaker=None):
+def enqueue_delivery(r, delivery_stream, messages):
+    """Durably copy accepted enriched-stream entries to final delivery."""
+    if not messages:
+        return
+    pipe = r.pipeline(transaction=True)
+    for _msg_id, fields in messages:
+        # Copy the original Avro payload and enrichment sidecar verbatim.  This
+        # lets the delivery worker decode exactly the same contract as ingest.
+        pipe.xadd(delivery_stream, fields)
+    pipe.execute()
+
+
+def drain(r, schema_cache, args, messages, speaker=None, delivery_stream=None):
     """Decode + insert a batch of (msg_id, fields); return ids to ACK."""
     decoded = []
     ack_ids = []
@@ -335,11 +346,23 @@ def drain(r, schema_cache, args, messages, speaker=None):
             except Exception as single_exc:  # noqa: BLE001 - keep worker alive, leave msg pending
                 metrics.incr(r, metrics.INGEST_METRICS_KEY, "message_insert_failed")
                 print(f"ERROR msg {msg_id!r}: {single_exc}", file=sys.stderr, flush=True)
-    try:
-        publish_alerts(r, speaker, inserted)
-    except Exception as exc:  # noqa: BLE001 - retain Redis messages for retry
-        print(f"ERROR final alert publish ({len(inserted)} alerts): {exc}", file=sys.stderr, flush=True)
-        return ack_ids
+    if delivery_stream:
+        try:
+            # This happens only after the database transaction commits.  A
+            # delivery outage can therefore never stall database ingestion.
+            inserted_ids = {item_id for item_id, _payload in inserted}
+            enqueue_delivery(r, delivery_stream, [
+                (msg_id, fields) for msg_id, fields in messages if msg_id in inserted_ids
+            ])
+        except Exception as exc:  # noqa: BLE001 - retain source messages for retry
+            print(f"ERROR enqueue final delivery ({len(inserted)} alerts): {exc}", file=sys.stderr, flush=True)
+            return ack_ids
+    else:
+        try:
+            publish_alerts(r, speaker, inserted)
+        except Exception as exc:  # noqa: BLE001 - retain Redis messages for retry
+            print(f"ERROR final alert publish ({len(inserted)} alerts): {exc}", file=sys.stderr, flush=True)
+            return ack_ids
 
     ack_ids.extend(msg_id for msg_id, _ in inserted)
     return ack_ids
@@ -398,27 +421,7 @@ def main():
         group=args.group,
     )
     metrics.set_text(r, metrics.SPEAKER_METRICS_KEY, "enabled", args.speak)
-    speaker = None
-    if args.speak:
-        speaker = Speaker(
-            db.SPEAKER_ENDPOINT,
-            db.SPEAKER_TOKEN,
-            base_url=db.SPEAKER_BASE_URL,
-            username=db.SPEAKER_USERNAME,
-            password=db.SPEAKER_PASSWORD,
-            source=db.SPEAKER_SOURCE,
-            category=db.SPEAKER_CATEGORY,
-            topic_rules=db.SPEAKER_TOPIC_RULES,
-            cutout_base_url=args.cutout_base_url,
-            chunk_size=db.SPEAKER_CHUNK_SIZE,
-            timeout=db.SPEAKER_TIMEOUT,
-            login_refresh_seconds=db.SPEAKER_LOGIN_REFRESH_SECONDS,
-        )
-        metrics.set_runtime(
-            r,
-            metrics.SPEAKER_METRICS_KEY,
-            stream=args.stream,
-        )
+    delivery_stream = db.REDIS_DELIVERY_STREAM if args.speak else None
 
     # Create the consumer group (idempotent).
     try:
@@ -434,7 +437,7 @@ def main():
     cutout_mode = f"disk:{args.cutout_dir}" if args.save_cutouts else "disabled"
     print(
         f"worker {args.consumer}: {args.stream} -> {db.SCHEMA} "
-        f"(group {args.group}, cutouts={cutout_mode}, speaker={'enabled' if speaker else 'disabled'})",
+        f"(group {args.group}, cutouts={cutout_mode}, delivery={delivery_stream or 'disabled'})",
         flush=True,
     )
 
@@ -446,7 +449,7 @@ def main():
             min_idle_time=args.min_idle_ms, start_id=cursor, count=args.batch,
         )
         if claimed:
-            ack_ids = drain(r, schema_cache, args, claimed, speaker)
+            ack_ids = drain(r, schema_cache, args, claimed, delivery_stream=delivery_stream)
             if ack_ids:
                 deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)
@@ -470,7 +473,7 @@ def main():
                 count=args.batch,
             )
             if claimed:
-                ack_ids = drain(r, schema_cache, args, claimed, speaker)
+                ack_ids = drain(r, schema_cache, args, claimed, delivery_stream=delivery_stream)
                 if ack_ids:
                     deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                     total += len(ack_ids)
@@ -485,7 +488,7 @@ def main():
         if not resp:
             continue
         for _stream, messages in resp:
-            ack_ids = drain(r, schema_cache, args, messages, speaker)
+            ack_ids = drain(r, schema_cache, args, messages, delivery_stream=delivery_stream)
             if ack_ids:
                 deleted = acknowledge_and_delete(r, args.stream, args.group, ack_ids)
                 total += len(ack_ids)

@@ -18,6 +18,14 @@ class SpeakerError(RuntimeError):
     """The final alert-delivery service did not accept a bulk request."""
 
 
+class SpeakerHTTPError(SpeakerError):
+    """A final-delivery HTTP request failed with a status code."""
+
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 CUTOUTS = (
     ("cutoutScience", "science"),
     ("cutoutTemplate", "template"),
@@ -153,6 +161,20 @@ class Speaker:
         self.next_login = self.clock() + self.login_refresh_seconds
         return True
 
+    def refresh_login(self):
+        """Immediately replace an expired/revoked bearer token."""
+        if not self.username or not self.password:
+            return False
+        token = login(
+            self.base_url,
+            self.username,
+            self.password,
+            client_factory=self.client_factory,
+        )
+        self._set_token(token)
+        self.next_login = self.clock() + self.login_refresh_seconds
+        return True
+
     def publish_batch(self, alerts):
         """Publish all alerts to the configured default category."""
         return self._publish_by_category({self.category: alerts})
@@ -209,23 +231,22 @@ class Speaker:
         for category, alerts in grouped_alerts.items():
             for start in range(0, len(alerts), self.chunk_size):
                 chunk = alerts[start:start + self.chunk_size]
-                response = self.session.post(
-                    self.endpoint,
-                    json={
-                        "alerts": [
-                            record_to_payload(
-                                alert,
-                                source=self.source,
-                                category=category,
-                                cutout_base_url=self.cutout_base_url,
-                            )
-                            for alert in chunk
-                        ]
-                    },
-                    timeout=self.timeout,
-                )
+                body = {"alerts": [
+                    record_to_payload(
+                        alert, source=self.source, category=category,
+                        cutout_base_url=self.cutout_base_url,
+                    )
+                    for alert in chunk
+                ]}
+                response = self.session.post(self.endpoint, json=body, timeout=self.timeout)
+                # A token can be revoked or expire before the scheduled refresh.
+                # Re-login once and replay only the rejected chunk.  Retrying a
+                # 401 with the same token would only amplify an outage.
+                if response.status_code == 401 and self.refresh_login():
+                    response = self.session.post(self.endpoint, json=body, timeout=self.timeout)
                 if response.status_code != 202:
-                    raise SpeakerError(
+                    raise SpeakerHTTPError(
+                        response.status_code,
                         f"bulk ingest returned {response.status_code}: {response.text[:300]}"
                     )
                 try:
