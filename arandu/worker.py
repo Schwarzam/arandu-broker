@@ -231,6 +231,29 @@ def ingest_alert(alert, save_cutouts, cutout_dir, cutout_base_url):
     ingest_batch([alert], save_cutouts, cutout_dir, cutout_base_url)
 
 
+def connect_database():
+    """Connect with a bounded server-side query duration for ingest work."""
+    db.database.connect(reuse_if_open=True)
+    # This is an integer parsed from configuration, not user-supplied SQL.
+    db.database.execute_sql(f"SET statement_timeout = {db.PG_STATEMENT_TIMEOUT_MS}")
+
+
+def is_connection_failure(exc):
+    message = str(exc).lower()
+    return any(marker in message for marker in (
+        "timeout reading from socket", "connection", "server closed", "terminating connection",
+    ))
+
+
+def reconnect_database():
+    try:
+        if not db.database.is_closed():
+            db.database.close()
+        connect_database()
+    except Exception as exc:  # noqa: BLE001 - next consumer loop will try again
+        print(f"ERROR database reconnect: {exc}", file=sys.stderr, flush=True)
+
+
 def decode_message(r, schema_cache, fields):
     schema_key = fields[b"schema_key"].decode()
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
@@ -333,6 +356,14 @@ def drain(r, schema_cache, args, messages, speaker=None, delivery_stream=None):
             file=sys.stderr,
             flush=True,
         )
+        # A network/server failure invalidates the whole connection.  Per-row
+        # fallback on that same connection makes the worker appear alive while
+        # it stops draining the stream. Reconnect and leave the complete batch
+        # pending for the normal reclaim path instead.
+        if is_connection_failure(exc):
+            metrics.incr(r, metrics.INGEST_METRICS_KEY, "database_connection_failed")
+            reconnect_database()
+            return ack_ids
         for msg_id, payload in decoded:
             try:
                 ingest_alert(
@@ -430,7 +461,7 @@ def main():
         if "BUSYGROUP" not in str(exc):
             raise
 
-    db.database.connect()
+    connect_database()
     schema_cache = {}
     total = 0
 

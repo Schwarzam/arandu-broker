@@ -64,6 +64,7 @@ database = PostgresqlDatabase(
     password=env("PGPASSWORD"),
     autorollback=True,
 )
+PG_STATEMENT_TIMEOUT_MS = env_int("PG_STATEMENT_TIMEOUT_MS", 30000)
 
 # Redis streams and consumer groups
 REDIS = {

@@ -16,3 +16,4 @@ notebooks/data
 notebooks/tmpvon1xlkl
 notebooks/hybrid_qnn_mnist.pt
 notebooks/teste_quant.ipynb
+data/monitor-history.jsonl
