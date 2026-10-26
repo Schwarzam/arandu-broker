@@ -48,7 +48,7 @@ services:
       - .:/app
     command: python3 -m arandu.enricher --plugins ${ENRICHER_PLUGINS:-arandu.enrichers.detection_quality,arandu.enrichers.simple_classifier,arandu.enrichers.lightcurve_summary} --history-mode payload
 
-  slow-enricher:
+  slow-fanout:
     build: .
     profiles: ["async-enrichment"]
     restart: unless-stopped
@@ -60,7 +60,35 @@ services:
       - redis
     volumes:
       - .:/app
-    command: python3 -m arandu.slow_enricher --plugins ${SLOW_ENRICHER_PLUGINS:?Set SLOW_ENRICHER_PLUGINS when enabling async enrichment}
+    command: python3 -m arandu.slow_fanout
+
+  slow-classifier:
+    build: .
+    profiles: ["async-enrichment"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.slow_enricher --stream rapid:alerts:slow:classifier --group slow_classifier --plugins arandu.enrichers.simple_classifier --batch ${SLOW_CLASSIFIER_BATCH:-100}
+
+  slow-lightcurve:
+    build: .
+    profiles: ["async-enrichment"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.slow_enricher --stream rapid:alerts:slow:lightcurve --group slow_lightcurve --plugins arandu.enrichers.lightcurve_summary --batch ${SLOW_LIGHTCURVE_BATCH:-25}
 
   enrichment-result-worker:
     build: .

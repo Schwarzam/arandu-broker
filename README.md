@@ -1,5 +1,8 @@
 # arandu
 
+For setup, operations, asynchronous enrichment, model scaling, and AI-Scope
+Kafka delivery, use the concise [operating guide](docs.md).
+
 Arandu is a Redis-stream alert broker with community enrichers, Postgres
 ingestion, and optional AI-scope delivery. All operations below use Docker
 Compose.
@@ -54,23 +57,25 @@ ENRICHER_PLUGINS=arandu.enrichers.detection_quality,arandu.enrichers.simple_clas
 
 ## Asynchronous slow enrichment
 
-Set fast plugins in `ENRICHER_PLUGINS` and slow plugins in
-`SLOW_ENRICHER_PLUGINS`. With `SLOW_ENRICHMENT_ENABLED=true`, the normal
+Set fast plugins in `ENRICHER_PLUGINS` and independent slow-model targets in
+`SLOW_ENRICHMENT_TARGETS`. With `SLOW_ENRICHMENT_ENABLED=true`, the normal
 enricher publishes its fast result to the database/delivery path and also puts
-the alert on a slow-work stream. `slow-enricher` publishes late model results;
-`enrichment-result-worker` upserts them by `(dia_source_id, enricher_name,
-version)` and emits an `enrichment_update` delivery event.
+the alert on a slow-work stream. `slow-fanout` copies every alert to every
+model-specific stream; each model service publishes late results independently.
+`enrichment-result-worker` upserts them by a stable result key and emits an
+`enrichment_update` delivery event.
 
 ```dotenv
 SLOW_ENRICHMENT_ENABLED=true
 ENRICHER_PLUGINS=arandu.enrichers.detection_quality
-SLOW_ENRICHER_PLUGINS=arandu.enrichers.simple_classifier,arandu.enrichers.lightcurve_summary
+SLOW_ENRICHMENT_TARGETS={"classifier":"arandu.enrichers.simple_classifier","lightcurve":"arandu.enrichers.lightcurve_summary"}
 ```
 
-Start the two extra consumers with:
+Start fan-out, one worker per model, and the result worker with:
 
 ```bash
-docker compose --profile async-enrichment up -d slow-enricher enrichment-result-worker
+docker compose --profile async-enrichment up -d \
+  slow-fanout slow-classifier slow-lightcurve enrichment-result-worker
 ```
 
 Before enabling the result worker against an existing database, apply the
@@ -93,7 +98,7 @@ docker compose run --rm db-init python3 scripts/check_async_enrichment.py
 ```
 
 Healthy steady state has low/zero lag and pending counts on `slow_work` and
-`late_results`, and a growing `late_enrichments` count with non-null
+each `slow_target_*` stream, plus `late_results`, and a growing `late_enrichments` count with non-null
 `result_key` values. The initial delivery has `payload.arandu.delivery_kind`
 `triage`; the later one has `enrichment_update` and carries the slow model
 outputs in `payload.enrichments`.

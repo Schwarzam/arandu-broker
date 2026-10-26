@@ -41,6 +41,10 @@ def main():
         "late_results": db.REDIS_ENRICHMENT_RESULT_STREAM,
         "delivery": db.REDIS_DELIVERY_STREAM,
     }
+    streams.update({
+        f"slow_target_{name}": f"{db.REDIS_SLOW_TARGET_PREFIX}{name}"
+        for name in db.SLOW_ENRICHMENT_TARGETS
+    })
     report = {"streams": {}}
     for name, stream in streams.items():
         report["streams"][name] = {
