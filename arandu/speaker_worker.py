@@ -14,6 +14,7 @@ import time
 import redis
 
 from arandu import db, metrics
+from arandu.kafka_speaker import KafkaSpeaker
 from arandu.speaker import Speaker
 from arandu.worker import decode_message, default_consumer_name
 
@@ -49,7 +50,11 @@ def publish(r, schema_cache, speaker, messages):
     if not decoded:
         return []
     records = [
-        {"alert": payload["alert"], "metadata": payload["metadata"]}
+        {
+            "alert": payload["alert"],
+            "metadata": payload["metadata"],
+            "provenance": payload.get("provenance", {}),
+        }
         for _msg_id, payload in decoded
     ]
     metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_attempted", len(records))
@@ -79,14 +84,26 @@ def main():
     if not db.SPEAKER_ENABLED:
         print("speaker disabled; exiting", flush=True)
         return
-    speaker = Speaker(
-        db.SPEAKER_ENDPOINT, db.SPEAKER_TOKEN, base_url=db.SPEAKER_BASE_URL,
-        username=db.SPEAKER_USERNAME, password=db.SPEAKER_PASSWORD,
-        source=db.SPEAKER_SOURCE, category=db.SPEAKER_CATEGORY,
-        topic_rules=db.SPEAKER_TOPIC_RULES, cutout_base_url=db.CUTOUT_BASE_URL,
-        chunk_size=db.SPEAKER_CHUNK_SIZE, timeout=db.SPEAKER_TIMEOUT,
-        login_refresh_seconds=db.SPEAKER_LOGIN_REFRESH_SECONDS,
-    )
+    if db.SPEAKER_TRANSPORT == "kafka":
+        speaker = KafkaSpeaker(
+            db.KAFKA_BOOTSTRAP_SERVERS, source=db.SPEAKER_SOURCE,
+            category=db.SPEAKER_CATEGORY, topic_rules=db.SPEAKER_TOPIC_RULES,
+            cutout_base_url=db.CUTOUT_BASE_URL, topic_prefix=db.KAFKA_TOPIC_PREFIX,
+            client_id=db.KAFKA_CLIENT_ID, timeout=db.KAFKA_DELIVERY_TIMEOUT_SECONDS,
+            security_protocol=db.KAFKA_SECURITY_PROTOCOL,
+            sasl_mechanism=db.KAFKA_SASL_MECHANISM,
+            sasl_username=db.KAFKA_SASL_USERNAME,
+            sasl_password=db.KAFKA_SASL_PASSWORD,
+        )
+    else:
+        speaker = Speaker(
+            db.SPEAKER_ENDPOINT, db.SPEAKER_TOKEN, base_url=db.SPEAKER_BASE_URL,
+            username=db.SPEAKER_USERNAME, password=db.SPEAKER_PASSWORD,
+            source=db.SPEAKER_SOURCE, category=db.SPEAKER_CATEGORY,
+            topic_rules=db.SPEAKER_TOPIC_RULES, cutout_base_url=db.CUTOUT_BASE_URL,
+            chunk_size=db.SPEAKER_CHUNK_SIZE, timeout=db.SPEAKER_TIMEOUT,
+            login_refresh_seconds=db.SPEAKER_LOGIN_REFRESH_SECONDS,
+        )
     metrics.set_text(r, metrics.SPEAKER_METRICS_KEY, "enabled", True)
     metrics.set_runtime(r, metrics.SPEAKER_METRICS_KEY, consumer=args.consumer,
                         stream=args.stream, group=args.group)
@@ -97,7 +114,11 @@ def main():
             raise
 
     schema_cache = {}
-    print(f"speaker {args.consumer}: {args.stream} (group {args.group})", flush=True)
+    print(
+        f"speaker {args.consumer}: {args.stream} (group {args.group}, "
+        f"transport={db.SPEAKER_TRANSPORT})",
+        flush=True,
+    )
     next_reclaim_at = time.monotonic()
     while not STOP:
         if time.monotonic() >= next_reclaim_at:

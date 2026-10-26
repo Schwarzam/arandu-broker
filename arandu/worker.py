@@ -31,7 +31,7 @@ import socket
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 
 import fastavro
 import redis
@@ -257,9 +257,19 @@ def reconnect_database():
 def decode_message(r, schema_cache, fields):
     schema_key = fields[b"schema_key"].decode()
     writer_schema = get_writer_schema(r, schema_cache, schema_key)
+    provenance = {
+        "event_id": fields.get(b"diaSourceId", b"").decode(),
+        "schema_key": schema_key,
+        "produced_at": fields.get(b"created_utc", b"").decode(),
+        "enriched_at": fields.get(b"enriched_utc", b"").decode(),
+        "delivery_enqueued_at": fields.get(b"delivery_enqueued_utc", b"").decode(),
+    }
+    if db.ARANDU_RUN_ID:
+        provenance["run_id"] = db.ARANDU_RUN_ID
     return {
         "alert": fastavro.schemaless_reader(io.BytesIO(fields[b"payload"]), writer_schema),
         "metadata": decode_enrichment_metadata(fields),
+        "provenance": {key: value for key, value in provenance.items() if value},
     }
 
 
@@ -290,7 +300,11 @@ def publish_alerts(r, speaker, decoded):
     metrics.incr(r, metrics.SPEAKER_METRICS_KEY, "publish_attempted", len(alerts))
     try:
         records = [
-            {"alert": payload["alert"], "metadata": payload["metadata"]}
+            {
+                "alert": payload["alert"],
+                "metadata": payload["metadata"],
+                "provenance": payload.get("provenance", {}),
+            }
             for _, payload in decoded
         ]
         # Retain compatibility with custom Speaker implementations while the
@@ -319,7 +333,9 @@ def enqueue_delivery(r, delivery_stream, messages):
     for _msg_id, fields in messages:
         # Copy the original Avro payload and enrichment sidecar verbatim.  This
         # lets the delivery worker decode exactly the same contract as ingest.
-        pipe.xadd(delivery_stream, fields)
+        delivery_fields = dict(fields)
+        delivery_fields[b"delivery_enqueued_utc"] = datetime.now(timezone.utc).isoformat().encode("utf-8")
+        pipe.xadd(delivery_stream, delivery_fields)
     pipe.execute()
 
 

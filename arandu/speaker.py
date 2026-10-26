@@ -49,7 +49,7 @@ def flux_njy_to_mag(flux_njy):
     return None
 
 
-def record_to_payload(record, *, source, category, cutout_base_url=None):
+def record_to_payload(record, *, source, category, cutout_base_url=None, provenance=None):
     """Map a RAPID Avro record to the ADSS bulk-ingest payload contract."""
     dia_source = record.get("diaSource") or {}
     flux = dia_source.get("psfFlux")
@@ -75,6 +75,10 @@ def record_to_payload(record, *, source, category, cutout_base_url=None):
         }
         if cutouts:
             payload["cutouts"] = cutouts
+    if provenance:
+        # AI-Scope stores and forwards this open JSON payload unchanged. Keep
+        # broker provenance namespaced so it cannot collide with survey fields.
+        payload["arandu"] = provenance
 
     return {
         "alert_id": str(record["diaSourceId"]),
@@ -219,7 +223,7 @@ class Speaker:
         grouped = {}
         for record in records:
             for category in self.categories_for(record.get("metadata")):
-                grouped.setdefault(category, []).append(record["alert"])
+                grouped.setdefault(category, []).append(record)
         self._publish_by_category(grouped)
         return len(records)
 
@@ -233,10 +237,11 @@ class Speaker:
                 chunk = alerts[start:start + self.chunk_size]
                 body = {"alerts": [
                     record_to_payload(
-                        alert, source=self.source, category=category,
+                        item.get("alert", item), source=self.source, category=category,
                         cutout_base_url=self.cutout_base_url,
+                        provenance=item.get("provenance") if isinstance(item, dict) and "alert" in item else None,
                     )
-                    for alert in chunk
+                    for item in chunk
                 ]}
                 response = self.session.post(self.endpoint, json=body, timeout=self.timeout)
                 # A token can be revoked or expire before the scheduled refresh.

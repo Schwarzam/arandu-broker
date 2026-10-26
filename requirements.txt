@@ -10,3 +10,4 @@ rich
 requests
 pandas
 matplotlib
+confluent-kafka==2.4.0

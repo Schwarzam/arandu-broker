@@ -75,6 +75,11 @@ minutes; use `--history-interval` or `--stream-info-interval` to change that.
 
 ## Delivery recovery
 
+Set `ARANDU_RUN_ID` for a benchmark or observing run to preserve that identity,
+the stable alert ID, schema key, and stage timestamps inside the AI-Scope
+alert's `payload.arandu` object. AI-Scope forwards this JSON payload to its
+Kafka category topic unchanged.
+
 Database ingestion and external AI-Scope delivery use separate Redis consumer
 groups. The worker commits the alert to Postgres, copies it to
 `rapid:alerts:delivery`, then ACKs the ingestion stream. If AI-Scope is down,
@@ -91,6 +96,28 @@ Use a stop timeout longer than the slowest real model batch. If a container is
 forced down before it finishes, Redis does not lose the alert: it remains a
 pending consumer-group message and is reclaimed after `--min-idle-ms` (60 s by
 default). Do not delete Redis streams or consumer groups during this process.
+
+### Direct AI-Scope Kafka delivery
+
+The default `SPEAKER_TRANSPORT=http` posts to the AI-Scope API, which publishes
+to Kafka. Trusted deployments can avoid that API hop by setting
+`SPEAKER_TRANSPORT=kafka`; the speaker then publishes the same `AlertIngest`
+JSON contract directly to `alerts.category.<category>` and ACKs its Redis
+message only after Kafka confirms delivery.
+
+Arandu intentionally does not start another Kafka broker. Attach only the
+speaker to the existing AI-Scope Kafka Docker network and use the overlay:
+
+```bash
+export AI_SCOPE_KAFKA_NETWORK=data_portal_app-network
+docker compose -f docker-compose.yml -f docker-compose.kafka.yml up -d speaker
+```
+
+Set `KAFKA_BOOTSTRAP_SERVERS`, and configure TLS/SASL and Kafka ACLs when the
+broker is not a trusted local development service. The Arandu credential should
+only have write permission for `alerts.category.*`. Direct delivery bypasses
+the AI-Scope API's role and category validation, so category provisioning stays
+an administrator/API operation.
 
 Scale only after the replacement is healthy:
 

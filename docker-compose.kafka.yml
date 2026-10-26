@@ -1,0 +1,13 @@
+# Optional overlay for direct delivery to the existing AI-Scope Kafka service.
+# First identify its Docker network, then run:
+# AI_SCOPE_KAFKA_NETWORK=<network> docker compose -f docker-compose.yml -f docker-compose.kafka.yml up -d speaker
+services:
+  speaker:
+    networks:
+      - default
+      - ai_scope_kafka
+
+networks:
+  ai_scope_kafka:
+    external: true
+    name: data_portal_app-network

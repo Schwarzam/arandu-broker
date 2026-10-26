@@ -103,3 +103,21 @@ SPEAKER_LOGIN_REFRESH_SECONDS = env_int(
     "SPEAKER_LOGIN_REFRESH_SECONDS", 7 * 60 * 60 + 45 * 60
 )
 SPEAKER_MIN_IDLE_MS = env_int("SPEAKER_MIN_IDLE_MS", 60000)
+SPEAKER_TRANSPORT = env("SPEAKER_TRANSPORT", "http").lower()
+if SPEAKER_TRANSPORT not in {"http", "kafka"}:
+    raise ValueError("SPEAKER_TRANSPORT must be 'http' or 'kafka'")
+
+# Direct AI-Scope Kafka delivery. The speaker container must be attached to the
+# AI-Scope Kafka network; this repository intentionally does not run a broker.
+KAFKA_BOOTSTRAP_SERVERS = env("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+KAFKA_TOPIC_PREFIX = env("KAFKA_TOPIC_PREFIX", "alerts.category.")
+KAFKA_CLIENT_ID = env("KAFKA_CLIENT_ID", "arandu")
+KAFKA_SECURITY_PROTOCOL = env("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT")
+KAFKA_SASL_MECHANISM = env("KAFKA_SASL_MECHANISM")
+KAFKA_SASL_USERNAME = env("KAFKA_SASL_USERNAME")
+KAFKA_SASL_PASSWORD = env("KAFKA_SASL_PASSWORD")
+KAFKA_DELIVERY_TIMEOUT_SECONDS = env_float("KAFKA_DELIVERY_TIMEOUT_SECONDS", 30)
+
+# Optional identifier recorded with every alert delivered to AI-Scope.  Set it
+# once per benchmark or observing run; an unset value is simply omitted.
+ARANDU_RUN_ID = env("ARANDU_RUN_ID")
