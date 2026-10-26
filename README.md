@@ -14,6 +14,10 @@ database schema once:
 docker compose build
 docker compose run --rm db-init
 docker compose up -d redis producer enricher worker speaker
+
+AI_SCOPE_KAFKA_NETWORK=data_portal_app-network \
+  docker compose -f docker-compose.yml -f docker-compose.kafka.yml \
+  up -d redis producer enricher worker speaker
 ```
 
 Follow service logs or open the dashboard:
