@@ -230,21 +230,25 @@ def drain(client, schema_cache, plugins, context, args, messages):
         try:
             enrichment_payload = json.dumps(enrichments, allow_nan=False).encode("utf-8")
             payload = encode_avro(writer_schema, enriched)
-            client.xadd(
-                args.output_stream,
-                {
-                    b"schema": fields.get(b"schema", b"rapid.v01_00.alert"),
-                    b"schema_key": schema_key.encode("utf-8"),
-                    b"diaSourceId": str(enriched["diaSourceId"]).encode("utf-8"),
-                    b"created_utc": fields.get(
-                        b"created_utc",
-                        datetime.now(timezone.utc).isoformat().encode("utf-8"),
-                    ),
-                    b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
-                    b"enrichments": enrichment_payload,
-                    b"payload": payload,
-                },
-            )
+            output_fields = {
+                b"schema": fields.get(b"schema", b"rapid.v01_00.alert"),
+                b"schema_key": schema_key.encode("utf-8"),
+                b"diaSourceId": str(enriched["diaSourceId"]).encode("utf-8"),
+                b"created_utc": fields.get(
+                    b"created_utc",
+                    datetime.now(timezone.utc).isoformat().encode("utf-8"),
+                ),
+                b"enriched_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
+                b"enrichments": enrichment_payload,
+                b"enrichment_phase": b"fast",
+                b"delivery_kind": b"triage",
+                b"payload": payload,
+            }
+            pipe = client.pipeline(transaction=True)
+            pipe.xadd(args.output_stream, output_fields)
+            if args.slow_output_stream:
+                pipe.xadd(args.slow_output_stream, output_fields)
+            pipe.execute()
             ack_ids.append(msg_id)
             metrics.incr(client, metrics.ENRICHER_METRICS_KEY, "published_messages")
         except Exception as exc:  # noqa: BLE001
@@ -269,6 +273,11 @@ def main():
     parser.add_argument("--block-ms", type=int, default=5000)
     parser.add_argument("--input-stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--output-stream", default=db.REDIS_ENRICHED_STREAM)
+    parser.add_argument(
+        "--slow-output-stream",
+        default=db.REDIS_SLOW_ENRICHMENT_STREAM if db.SLOW_ENRICHMENT_ENABLED else None,
+        help="Optional stream for independent slow-enrichment workers",
+    )
     parser.add_argument("--group", default=db.REDIS_ENRICH_GROUP)
     parser.add_argument(
         "--min-idle-ms",

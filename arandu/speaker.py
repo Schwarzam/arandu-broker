@@ -9,6 +9,7 @@ it.
 
 import math
 import time
+from datetime import datetime
 
 import adss
 import requests
@@ -49,7 +50,20 @@ def flux_njy_to_mag(flux_njy):
     return None
 
 
-def record_to_payload(record, *, source, category, cutout_base_url=None, provenance=None):
+def delivery_enrichments(enrichments):
+    """Make database timestamps safe for the AI-Scope JSON contract."""
+    normalized = []
+    for result in enrichments or ():
+        value = dict(result)
+        if isinstance(value.get("enriched_at"), datetime):
+            value["enriched_at"] = value["enriched_at"].isoformat()
+        normalized.append(value)
+    return normalized
+
+
+def record_to_payload(
+    record, *, source, category, cutout_base_url=None, provenance=None, enrichments=None,
+):
     """Map a RAPID Avro record to the ADSS bulk-ingest payload contract."""
     dia_source = record.get("diaSource") or {}
     flux = dia_source.get("psfFlux")
@@ -79,6 +93,8 @@ def record_to_payload(record, *, source, category, cutout_base_url=None, provena
         # AI-Scope stores and forwards this open JSON payload unchanged. Keep
         # broker provenance namespaced so it cannot collide with survey fields.
         payload["arandu"] = provenance
+    if enrichments:
+        payload["enrichments"] = delivery_enrichments(enrichments)
 
     return {
         "alert_id": str(record["diaSourceId"]),
@@ -240,6 +256,7 @@ class Speaker:
                         item.get("alert", item), source=self.source, category=category,
                         cutout_base_url=self.cutout_base_url,
                         provenance=item.get("provenance") if isinstance(item, dict) and "alert" in item else None,
+                        enrichments=item.get("metadata") if isinstance(item, dict) and "alert" in item else None,
                     )
                     for item in chunk
                 ]}

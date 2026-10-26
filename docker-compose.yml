@@ -48,6 +48,34 @@ services:
       - .:/app
     command: python3 -m arandu.enricher --plugins ${ENRICHER_PLUGINS:-arandu.enrichers.detection_quality,arandu.enrichers.simple_classifier,arandu.enrichers.lightcurve_summary} --history-mode payload
 
+  slow-enricher:
+    build: .
+    profiles: ["async-enrichment"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.slow_enricher --plugins ${SLOW_ENRICHER_PLUGINS:?Set SLOW_ENRICHER_PLUGINS when enabling async enrichment}
+
+  enrichment-result-worker:
+    build: .
+    profiles: ["async-enrichment"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+    command: python3 -m arandu.enrichment_result_worker
+
   worker:
     build: .
     restart: unless-stopped

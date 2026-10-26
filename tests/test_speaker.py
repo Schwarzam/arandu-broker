@@ -144,6 +144,15 @@ class SpeakerTests(unittest.TestCase):
             {"event_id": "42", "run_id": "benchmark-01"},
         )
 
+    def test_routed_delivery_includes_enrichment_update(self):
+        session = Session([Response(202, {"count": 1})])
+        speaker = Speaker("https://example.test/bulk", "token", session=session)
+        metadata = [{"enricher_name": "slow-model", "value": {"label": "candidate"}}]
+
+        speaker.publish_routed_batch([{"alert": alert(42), "metadata": metadata}])
+
+        self.assertEqual(session.requests[0][1]["alerts"][0]["payload"]["enrichments"], metadata)
+
     def test_publish_chunks_at_the_service_limit(self):
         session = Session([Response(202, {"count": 2}), Response(202, {"count": 1})])
         speaker = Speaker("https://example.test/bulk", "token", chunk_size=2, session=session)

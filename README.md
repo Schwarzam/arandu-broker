@@ -18,7 +18,18 @@ docker compose up -d redis producer enricher worker speaker
 AI_SCOPE_KAFKA_NETWORK=data_portal_app-network \
   docker compose -f docker-compose.yml -f docker-compose.kafka.yml \
   up -d redis producer enricher worker speaker
+
+
+docker compose run --rm --no-deps enricher \
+    python3 scripts/sync_categories.py --dry-run
+
+docker compose run --rm --no-deps enricher \
+    python3 scripts/sync_categories.py --prune --dry-run
 ```
+
+Migrations
+docker compose run --rm db-init \
+    python3 scripts/run_migration.py migrations/20261026_enrichment_identity.sql
 
 Follow service logs or open the dashboard:
 
@@ -40,6 +51,52 @@ ENRICHER_PLUGINS=arandu.enrichers.detection_quality,arandu.enrichers.simple_clas
 ```
 
 ## Add or change enrichers safely
+
+## Asynchronous slow enrichment
+
+Set fast plugins in `ENRICHER_PLUGINS` and slow plugins in
+`SLOW_ENRICHER_PLUGINS`. With `SLOW_ENRICHMENT_ENABLED=true`, the normal
+enricher publishes its fast result to the database/delivery path and also puts
+the alert on a slow-work stream. `slow-enricher` publishes late model results;
+`enrichment-result-worker` upserts them by `(dia_source_id, enricher_name,
+version)` and emits an `enrichment_update` delivery event.
+
+```dotenv
+SLOW_ENRICHMENT_ENABLED=true
+ENRICHER_PLUGINS=arandu.enrichers.detection_quality
+SLOW_ENRICHER_PLUGINS=arandu.enrichers.simple_classifier,arandu.enrichers.lightcurve_summary
+```
+
+Start the two extra consumers with:
+
+```bash
+docker compose --profile async-enrichment up -d slow-enricher enrichment-result-worker
+```
+
+Before enabling the result worker against an existing database, apply the
+identity migration. It adds a retry key for late results without altering
+historical append-only enrichment rows:
+
+```bash
+docker compose run --rm db-init \
+  python3 scripts/run_migration.py migrations/20261026_enrichment_identity.sql
+```
+
+Slow plugins must treat their returned `alert` as read-only: the primary alert
+was already ingested by the fast path. Only their structured enrichment result
+is persisted and delivered late.
+
+Check the branch after producing alerts:
+
+```bash
+docker compose run --rm db-init python3 scripts/check_async_enrichment.py
+```
+
+Healthy steady state has low/zero lag and pending counts on `slow_work` and
+`late_results`, and a growing `late_enrichments` count with non-null
+`result_key` values. The initial delivery has `payload.arandu.delivery_kind`
+`triage`; the later one has `enrichment_update` and carries the slow model
+outputs in `payload.enrichments`.
 
 You can change `ENRICHER_PLUGINS` while alerts continue arriving. Do **not**
 stop, recreate, or run `down` on Redis: this Compose configuration deliberately
@@ -132,11 +189,27 @@ docker compose up -d --scale worker=3 worker
 
 ## AI-scope categories and routing
 
-Provision categories as an AI-scope administrator before configuring routing:
+Synchronize every category referenced by `SPEAKER_CATEGORY` and
+`SPEAKER_TOPIC_RULES` as an AI-Scope administrator:
 
 ```bash
-docker compose run --rm --no-deps enricher python3 manage_category.py
+docker compose run --rm --no-deps enricher python3 scripts/sync_categories.py
 ```
+
+The command is idempotent: it creates missing categories but never deletes or
+modifies existing ones by default. Add `--prune` to remove categories no longer
+in the routing policy, but only when their description is the managed marker;
+preview that destructive operation first:
+
+```bash
+docker compose run --rm --no-deps enricher \
+  python3 scripts/sync_categories.py --prune --dry-run
+```
+
+It uses
+`SPEAKER_TOKEN`, or logs in with `SPEAKER_USERNAME` and `SPEAKER_PASSWORD`.
+This must run before direct Kafka delivery because direct producers bypass the
+AI-Scope API's category validation.
 
 Then set the default category and admin-owned routing policy in `.env`:
 

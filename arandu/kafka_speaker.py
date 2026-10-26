@@ -87,6 +87,7 @@ class KafkaSpeaker:
                     alert, source=self.source, category=category,
                     cutout_base_url=self.cutout_base_url,
                     provenance=record.get("provenance"),
+                    enrichments=record.get("metadata"),
                 )
                 self.producer.produce(
                     self.topic_prefix + category,

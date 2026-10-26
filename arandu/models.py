@@ -239,6 +239,9 @@ class Enrichment(BaseModel):
     )
     enricher_name = TextField(index=True)
     version = TextField()
+    # Late-result workers populate this deterministic key. Legacy append-only
+    # rows remain NULL and therefore remain valid historical records.
+    result_key = TextField(null=True, unique=True)
     value = BinaryJSONField(null=True)
     enriched_at = DateTimeField(constraints=[SQL("DEFAULT now()")], index=True)
     additionals = BinaryJSONField(default=dict)

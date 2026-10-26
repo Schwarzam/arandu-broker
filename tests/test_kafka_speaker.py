@@ -45,6 +45,7 @@ class KafkaSpeakerTests(unittest.TestCase):
         self.assertEqual(key, b"42")
         self.assertEqual(payload["alert_id"], "42")
         self.assertEqual(payload["payload"]["arandu"]["run_id"], "test-run")
+        self.assertEqual(payload["payload"]["enrichments"][0]["enricher_name"], "classifier")
 
     def test_does_not_confirm_batch_when_kafka_reports_an_error(self):
         speaker = KafkaSpeaker("kafka:9092", producer=Producer(error="unavailable"))

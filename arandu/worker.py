@@ -263,6 +263,8 @@ def decode_message(r, schema_cache, fields):
         "produced_at": fields.get(b"created_utc", b"").decode(),
         "enriched_at": fields.get(b"enriched_utc", b"").decode(),
         "delivery_enqueued_at": fields.get(b"delivery_enqueued_utc", b"").decode(),
+        "enrichment_phase": fields.get(b"enrichment_phase", b"").decode(),
+        "delivery_kind": fields.get(b"delivery_kind", b"").decode(),
     }
     if db.ARANDU_RUN_ID:
         provenance["run_id"] = db.ARANDU_RUN_ID
