@@ -541,8 +541,13 @@ def make_alert(
     include_object=True,
     include_cutouts=True,
     observation_mjd=None,
+    object_id_base=None,
 ):
-    object_id = random.randint(10_000_000, 99_999_999) if include_object else None
+    object_id = (
+        object_id_base + int(alert_id)
+        if object_id_base is not None
+        else random.randint(10_000_000, 99_999_999)
+    ) if include_object else None
     current_mjd = mjd_now() if observation_mjd is None else float(observation_mjd)
     profile = _lightcurve_profile(current_mjd)
     ra = random.uniform(0.0, 360.0)
@@ -628,6 +633,10 @@ def main():
     )
     parser.add_argument("--no-history", action="store_true")
     parser.add_argument("--no-object", action="store_true")
+    parser.add_argument(
+        "--object-id-base", type=int, default=None,
+        help="Deterministic base for generated diaObjectId values; benchmark use",
+    )
     parser.add_argument("--no-cutouts", action="store_true")
     parser.add_argument("--schema-key", default="rapid:schema:v01_00")
     args = parser.parse_args()
@@ -667,6 +676,7 @@ def main():
             include_history=not args.no_history,
             include_object=not args.no_object,
             include_cutouts=not args.no_cutouts,
+            object_id_base=args.object_id_base,
         )
 
         payload = encode_avro(schema, alert)

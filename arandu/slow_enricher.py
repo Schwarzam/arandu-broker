@@ -109,13 +109,36 @@ def main():
     db.database.connect(reuse_if_open=True)
     cache = {}
     while not STOP:
-        _cursor, claimed, _deleted = client.xautoclaim(
-            args.stream, args.group, args.consumer, args.min_idle_ms, "0-0", count=args.batch,
-        )
+        try:
+            _cursor, claimed, _deleted = client.xautoclaim(
+                args.stream, args.group, args.consumer, args.min_idle_ms, "0-0", count=args.batch,
+            )
+        except redis.ResponseError as exc:
+            # Redis may remove an empty stream and its consumer group after
+            # the last entry is XDEL'd. Recreate the queue/group before the
+            # next read instead of letting the worker restart-loop forever.
+            if "NOGROUP" not in str(exc):
+                raise
+            try:
+                client.xgroup_create(args.stream, args.group, id="0", mkstream=True)
+            except redis.ResponseError as recreate_exc:
+                if "BUSYGROUP" not in str(recreate_exc):
+                    raise
+            continue
         messages = claimed
         if not messages:
-            response = client.xreadgroup(args.group, args.consumer, {args.stream: ">"},
-                                         count=args.batch, block=args.block_ms)
+            try:
+                response = client.xreadgroup(args.group, args.consumer, {args.stream: ">"},
+                                             count=args.batch, block=args.block_ms)
+            except redis.ResponseError as exc:
+                if "NOGROUP" not in str(exc):
+                    raise
+                try:
+                    client.xgroup_create(args.stream, args.group, id="0", mkstream=True)
+                except redis.ResponseError as recreate_exc:
+                    if "BUSYGROUP" not in str(recreate_exc):
+                        raise
+                continue
             messages = response[0][1] if response else []
         ids = drain(client, cache, plugins, context, args, messages)
         if ids:

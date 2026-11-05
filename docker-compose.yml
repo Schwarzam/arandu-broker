@@ -116,7 +116,7 @@ services:
     volumes:
       - .:/app
       # Must match CUTOUT_DIR in .env and the directory Nginx serves.
-      - /home/astrodados4/arandu/data/cutouts:/home/astrodados4/arandu/data/cutouts
+      - /mnt/data/arandu/cutouts:/mnt/data/arandu/cutouts
     command: python3 -m arandu.worker
 
   speaker:
