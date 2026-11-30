@@ -155,7 +155,23 @@ def save_cutout(root, base_url, dia_id, kind, data):
     return f"{base_url.rstrip('/')}/{dia_id}/{fname}"
 
 
-def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
+def save_cutout_with_stats(root, base_url, dia_id, kind, data, stats):
+    """Write a cutout and accumulate measured filesystem work for this batch."""
+    if data is None:
+        return None
+    started = time.perf_counter()
+    obj_dir = os.path.join(root, str(dia_id))
+    os.makedirs(obj_dir, exist_ok=True)
+    fname = f"{kind}.fits"
+    with open(os.path.join(obj_dir, fname), "wb") as f:
+        f.write(data)
+    stats["files"] = stats.get("files", 0) + 1
+    stats["bytes"] = stats.get("bytes", 0) + len(data)
+    stats["seconds"] = stats.get("seconds", 0.0) + (time.perf_counter() - started)
+    return f"{base_url.rstrip('/')}/{dia_id}/{fname}"
+
+
+def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url, cutout_stats=None):
     """Convert one decoded alert into per-table rows ready for insertion."""
     rows = defaultdict(list)
     enrichment_metadata = alert.pop("_enrichment_metadata", None) or []
@@ -194,9 +210,15 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
         alert_row["ingested_at"] = ingested_at
     for payload_field, column_field, kind in CUTOUTS:
         if save_cutouts:
-            alert_row[column_field] = save_cutout(
-                cutout_dir, cutout_base_url, dia_id, kind, alert.get(payload_field)
-            )
+            if cutout_stats is None:
+                alert_row[column_field] = save_cutout(
+                    cutout_dir, cutout_base_url, dia_id, kind, alert.get(payload_field)
+                )
+            else:
+                alert_row[column_field] = save_cutout_with_stats(
+                    cutout_dir, cutout_base_url, dia_id, kind,
+                    alert.get(payload_field), cutout_stats,
+                )
         else:
             alert_row[column_field] = None
     rows[m.Alert].append(alert_row)
@@ -205,11 +227,13 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url):
     return rows
 
 
-def ingest_batch(alerts, save_cutouts, cutout_dir, cutout_base_url):
+def ingest_batch(alerts, save_cutouts, cutout_dir, cutout_base_url, cutout_stats=None):
     """Write a decoded alert batch in one transaction using bulk inserts."""
     batched_rows = defaultdict(list)
     for alert in alerts:
-        alert_rows = build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url)
+        alert_rows = build_alert_rows(
+            alert, save_cutouts, cutout_dir, cutout_base_url, cutout_stats
+        )
         for model, rows in alert_rows.items():
             batched_rows[model].extend(rows)
 
@@ -358,15 +382,21 @@ def drain(r, schema_cache, args, messages, speaker=None, delivery_stream=None):
         return ack_ids
 
     inserted = []
+    cutout_stats = {}
     try:
         ingest_batch(
             [payload["alert"] | {"_enrichment_metadata": payload["metadata"]} for _, payload in decoded],
             args.save_cutouts,
             args.cutout_dir,
             args.cutout_base_url,
+            cutout_stats,
         )
         inserted = decoded
         metrics.incr(r, metrics.INGEST_METRICS_KEY, "inserted_messages", len(inserted))
+        if cutout_stats:
+            metrics.incr(r, metrics.INGEST_METRICS_KEY, "cutout_files", cutout_stats["files"])
+            metrics.incr(r, metrics.INGEST_METRICS_KEY, "cutout_bytes", cutout_stats["bytes"])
+            metrics.incr_float(r, metrics.INGEST_METRICS_KEY, "cutout_write_seconds", cutout_stats["seconds"])
     except Exception as exc:  # noqa: BLE001 - isolate bad rows without dropping the batch
         metrics.incr(r, metrics.INGEST_METRICS_KEY, "batch_insert_failed")
         print(

@@ -3,6 +3,7 @@
 import argparse
 import signal
 import sys
+from datetime import datetime, timezone
 
 import redis
 
@@ -28,10 +29,16 @@ def upsert_results(dia_source_id, results):
     """Replace the current value for an idempotent source/model/version key."""
     with db.database.atomic():
         for result in results:
+            # Keep model completion (`enriched_at`) separate from the time at
+            # which this result became queryable in PostgreSQL.  The latter is
+            # required for end-to-end late-delivery measurements.
+            additionals = dict(result.get("additionals") or {})
+            additionals["persisted_utc"] = datetime.now(timezone.utc).isoformat()
             row = {
                 "dia_source": dia_source_id,
                 "result_key": f"{dia_source_id}:{result['enricher_name']}:{result['version']}",
                 **result,
+                "additionals": additionals,
             }
             m.Enrichment.insert(row).on_conflict(
                 conflict_target=(m.Enrichment.result_key,),

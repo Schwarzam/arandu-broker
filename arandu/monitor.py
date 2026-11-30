@@ -163,11 +163,18 @@ def gather_pg(database, schema, exact):
     return d
 
 
-def gather_cutouts(cutout_dir, with_size):
-    d = {"dir": cutout_dir, "objects": 0, "bytes": None, "exists": True}
+def gather_cutouts(cutout_dir, with_size, scan_limit=100_000):
+    d = {"dir": cutout_dir, "objects": 0, "bytes": None,
+         "objects_truncated": False, "exists": True}
     try:
         with os.scandir(cutout_dir) as it:
-            d["objects"] = sum(1 for e in it if e.is_dir())
+            for entry in it:
+                if not entry.is_dir():
+                    continue
+                d["objects"] += 1
+                if scan_limit and d["objects"] >= scan_limit:
+                    d["objects_truncated"] = True
+                    break
     except FileNotFoundError:
         d["exists"] = False
     if with_size and d["exists"]:
@@ -203,6 +210,23 @@ def gather_metrics(r):
         }
 
 
+def gather_producer(r, id_counter_key="rapid:producer:next_dia_source_id",
+                    roman_cursor_key="rapid:producer:roman_cursor"):
+    """Read the producer's durable ID and Roman dataset cursors."""
+    d = {"ok": False, "id_counter_key": id_counter_key,
+         "roman_cursor_key": roman_cursor_key}
+    try:
+        counter = r.get(id_counter_key)
+        cursor = r.get(roman_cursor_key)
+        d["next_dia_source_id"] = int(counter) + 1 if counter is not None else None
+        d["roman_cursor"] = int(cursor) if cursor is not None else None
+        d["source"] = os.environ.get("PRODUCER_SOURCE", "roman")
+        d["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        d["error"] = str(exc)
+    return d
+
+
 # --------------------------------------------------------------------------- #
 # Rendering
 # --------------------------------------------------------------------------- #
@@ -228,7 +252,7 @@ def uptime_since(value, now):
     return f"up {max(0, now - started):.0f}s"
 
 
-def render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now):
+def render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, producer, cfg, now):
     elapsed = max(1e-9, now - state["start"])
 
     produced = raw_rd.get("entries_added", 0)
@@ -263,6 +287,14 @@ def render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now)
     pipe.add_row("unacked (pending)", human(pending_total))
     pipe.add_row("delivery pending", human(delivery_pending))
     pipe.add_row("lifetime deficit", f"[{deficit_style}]{human(deficit)}[/]")
+    if producer.get("ok"):
+        source = producer.get("source", "unknown")
+        next_id = producer.get("next_dia_source_id")
+        cursor = producer.get("roman_cursor")
+        pipe.add_row("producer source", str(source))
+        pipe.add_row("next diaSourceId", str(next_id) if next_id is not None else "-")
+        if cursor is not None:
+            pipe.add_row("Roman cursor", human(cursor))
 
     # ---- Redis ------------------------------------------------------------- #
     rtab = Table(box=box.SIMPLE, expand=True)
@@ -328,6 +360,8 @@ def render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now)
     ctab.add_column("v", justify="right", style="bold")
     ctab.add_row("directory", ct["dir"])
     ctab.add_row("object dirs", human(ct["objects"]))
+    if ct.get("objects_truncated"):
+        ctab.add_row("count", "[dim]sample capped[/]")
     if ct["bytes"] is not None:
         ctab.add_row("total size", human_bytes(ct["bytes"]))
     else:
@@ -480,6 +514,10 @@ def main():
     parser.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     parser.add_argument("--exact", action="store_true", help="Exact count(*) instead of estimate")
     parser.add_argument("--disk", action="store_true", help="Walk cutout dir for total size")
+    parser.add_argument(
+        "--cutout-scan-limit", type=int, default=100_000,
+        help="Maximum cutout directories to count per refresh (0 means unlimited)",
+    )
     parser.add_argument("--schema", default=db.SCHEMA)
     parser.add_argument("--raw-stream", default=db.REDIS_RAW_STREAM)
     parser.add_argument("--ingest-stream", default=db.REDIS_ENRICHED_STREAM)
@@ -511,8 +549,10 @@ def main():
 
     if args.history_interval <= 0 or args.stream_info_interval <= 0:
         parser.error("--history-interval and --stream-info-interval must be positive")
+    if args.cutout_scan_limit < 0:
+        parser.error("--cutout-scan-limit must be >= 0")
 
-    def save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data):
+    def save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, producer):
         if not args.history_file:
             return
         parent = os.path.dirname(args.history_file)
@@ -527,6 +567,7 @@ def main():
             "postgres": pg,
             "cutouts": ct,
             "metrics": metric_data,
+            "producer": producer,
         }
         with open(args.history_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, default=str, separators=(",", ":")) + "\n")
@@ -552,12 +593,13 @@ def main():
         if refresh_stream_info:
             snapshot.next_stream_info_at = now + args.stream_info_interval
         pg = gather_pg(database, args.schema, args.exact)
-        ct = gather_cutouts(args.cutout_dir, args.disk)
+        ct = gather_cutouts(args.cutout_dir, args.disk, args.cutout_scan_limit)
         metric_data = gather_metrics(r)
+        producer = gather_producer(r)
         if now >= snapshot.next_history_at:
-            save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data)
+            save_history(now, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, producer)
             snapshot.next_history_at = now + args.history_interval
-        return render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, cfg, now)
+        return render(state, raw_rd, ingest_rd, delivery_rd, pg, ct, metric_data, producer, cfg, now)
 
     snapshot.next_history_at = 0
     snapshot.next_stream_info_at = 0

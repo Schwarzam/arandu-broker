@@ -1,11 +1,13 @@
 import io
 import random
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
 
-from arandu.producer import make_alert
+from arandu.producer import make_alert, _roman_truth_path, _read_truth_rows
 
 
 class ProducerTests(unittest.TestCase):
@@ -38,6 +40,19 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(alert["diaObject"]["nDiaSources"], len(all_sources))
         self.assertEqual(alert["diaObject"]["firstDiaSourceMjdTai"], history[0]["midpointMjdTai"])
         self.assertEqual(alert["diaObject"]["lastDiaSourceMjdTai"], current["midpointMjdTai"])
+
+    def test_roman_truth_path_and_parser(self):
+        with tempfile.TemporaryDirectory() as root:
+            image_root = Path(root) / "images"
+            truth_root = Path(root) / "truth"
+            image = image_root / "H158" / "21027" / "Roman_TDS_simple_model_H158_21027_7.fits.gz"
+            image.parent.mkdir(parents=True)
+            image.touch()
+            expected = truth_root / "H158" / "21027" / "Roman_TDS_index_H158_21027_7.txt"
+            self.assertEqual(_roman_truth_path(str(image), str(image_root), str(truth_root)), str(expected))
+            expected.parent.mkdir(parents=True)
+            expected.write_text("# header\n1 2 3 4 5 6 7 8 star\n")
+            self.assertEqual(next(_read_truth_rows(str(expected)))["object_id"], 1)
 
 
 if __name__ == "__main__":

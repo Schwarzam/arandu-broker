@@ -19,6 +19,9 @@ enriched Redis stream → worker → Postgres.
 | **redis lag** | Current unread backlog on the ingest stream consumed by the DB worker. This is the best live queue-depth signal for Postgres ingest. |
 | **unacked (pending)** | Ingest-stream messages delivered to a worker but not yet `XACK`'d (in flight or from a crashed worker). |
 | **lifetime deficit** | `produced − ingested`: cumulative historical gap between total raw alerts ever produced and total alerts written to Postgres. This can stay high even when current producer and worker rates match. |
+| **producer source** | Producer mode, normally `roman` for RomanTDS alerts. |
+| **next diaSourceId** | Next ID reserved by the producer's durable Redis counter. |
+| **Roman cursor** | Number of the next Roman truth detection to emit; it survives producer restarts and resets when the dataset is replayed. |
 
 ### Redis
 Status dot is green when Redis is reachable. This panel tracks the ingest stream

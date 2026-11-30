@@ -33,7 +33,14 @@ services:
       - redis
     volumes:
       - .:/app
-    command: python3 -m arandu.producer --rate ${ALERT_RATE:-10} 
+      - ${ROMAN_IMAGES_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/images/simple_model}:/data/roman/images:ro
+      - ${ROMAN_TRUTH_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth}:/data/roman/truth:ro
+    command: >-
+      python3 -m arandu.producer --rate ${ALERT_RATE:-10}
+      --source ${PRODUCER_SOURCE:-roman}
+      --roman-images /data/roman/images
+      --roman-truth /data/roman/truth
+      --roman-max-sources-per-image ${ROMAN_MAX_SOURCES_PER_IMAGE:-1}
 
   enricher:
     build: .
@@ -144,7 +151,7 @@ services:
       - redis
     volumes:
       - .:/app
-      #- /home/astrodados4/arandu/data:/home/astrodados4/arandu/data
+      - ${CUTOUT_DIR_HOST:-/mnt/data/arandu/cutouts}:/mnt/data/arandu/cutouts:ro
     command: python3 -m arandu.monitor --interval 30 --history-file /app/data/monitor-history.jsonl
     stdin_open: true
     tty: true

@@ -3,6 +3,8 @@ adss
 fastavro
 astropy
 numpy
+scikit-learn==1.6.1
+joblib
 peewee
 psycopg2-binary
 python-dotenv

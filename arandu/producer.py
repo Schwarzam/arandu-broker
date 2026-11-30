@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate synthetic RAPID v01.00 alert packets with 128x128 FITS cutouts
+Generate synthetic RAPID v01.00 alert packets with configurable FITS cutouts
 and insert them into Redis at a controlled rate.
 
 Install:
@@ -17,8 +17,10 @@ import argparse
 import io
 import json
 import math
+import multiprocessing
 import os
 import random
+import re
 import signal
 import time
 from datetime import datetime, timezone
@@ -46,6 +48,9 @@ ROMAN_FILTERS = ["F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"]
 
 STOP = False
 DEFAULT_START_ID = 9503000001
+DEFAULT_ROMAN_IMAGES = "/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/images/simple_model"
+DEFAULT_ROMAN_TRUTH = "/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth"
+DEFAULT_ID_COUNTER_KEY = "rapid:producer:next_dia_source_id"
 
 
 def handle_stop(signum, frame):
@@ -107,6 +112,156 @@ def resolve_start_id(client, stream, requested_start_id):
         return latest_id + 1, source
 
     return DEFAULT_START_ID, "default"
+
+
+def initialize_id_counter(client, key, first_id):
+    """Initialize the durable ID allocator without moving it backwards."""
+    requested_previous = int(first_id) - 1
+    current = client.get(key)
+    if current is None:
+        client.set(key, requested_previous, nx=True)
+        current = client.get(key)
+    if current is not None and int(current) < requested_previous:
+        # This path is only reached when a stream/DB was restored without its
+        # producer key.  Never lower an existing counter: that would duplicate
+        # IDs from a still-running producer.
+        client.set(key, requested_previous)
+
+
+def _roman_truth_path(image_path, image_root, truth_root):
+    relative = os.path.relpath(image_path, image_root)
+    relative = re.sub(r"^([^/]+)/", r"\1/", relative)
+    relative = re.sub(r"Roman_TDS_simple_model_", "Roman_TDS_index_", relative)
+    if relative.endswith(".fits.gz"):
+        relative = relative[:-8] + ".txt"
+    return os.path.join(truth_root, relative)
+
+
+def _read_truth_rows(path):
+    with open(path, encoding="utf-8") as truth:
+        for line in truth:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split()
+            if len(fields) < 9:
+                continue
+            yield {
+                "object_id": int(fields[0]),
+                "ra": float(fields[1]),
+                "dec": float(fields[2]),
+                "x": float(fields[3]),
+                "y": float(fields[4]),
+                "realized_flux": float(fields[5]),
+                "flux": float(fields[6]),
+                "mag": float(fields[7]),
+                "obj_type": fields[8],
+            }
+
+
+def iter_roman_sources(image_root, truth_root, max_sources_per_image=0, start_position=0):
+    """Yield real RomanTDS images and their matching truth detections."""
+    paths = sorted(os.path.join(root, name)
+                   for root, _dirs, names in os.walk(image_root)
+                   for name in names if name.endswith(".fits.gz"))
+    if not paths:
+        raise FileNotFoundError(f"no Roman FITS images found below {image_root}")
+    position = 0
+    for image_path in paths:
+        truth_path = _roman_truth_path(image_path, image_root, truth_root)
+        if not os.path.exists(truth_path):
+            continue
+        with fits.open(image_path, memmap=False) as hdul:
+            header = hdul[0].header.copy()
+            sci_hdu = hdul["SCI"]
+            height = int(sci_hdu.header.get("NAXIS2", 0))
+            width = int(sci_hdu.header.get("NAXIS1", 0))
+            data = None
+            rows = _read_truth_rows(truth_path)
+            selected = 0
+            for row in rows:
+                # The truth catalog is a detector tile plus a small margin;
+                # sources outside the SCI footprint cannot produce a cutout.
+                if not (0 <= row["x"] <= width and 0 <= row["y"] <= height):
+                    continue
+                if max_sources_per_image and selected >= max_sources_per_image:
+                    break
+                selected += 1
+                if position < start_position:
+                    position += 1
+                    continue
+                if data is None:
+                    data = np.asarray(sci_hdu.data)
+                if position >= start_position:
+                    yield position, image_path, header, data, row
+                position += 1
+
+
+def _roman_cutout(data, header, row, source, kind, size=128):
+    """Serialize a real SCI cutout centered on one truth detection."""
+    height, width = data.shape[-2:]
+    cx = max(0, min(width - 1, int(round(row["x"])) - 1))
+    cy = max(0, min(height - 1, int(round(row["y"])) - 1))
+    half = size // 2
+    x0, x1 = max(0, cx - half), min(width, cx + half)
+    y0, y1 = max(0, cy - half), min(height, cy + half)
+    cutout = np.asarray(data[y0:y1, x0:x1], dtype=np.float32)
+    hdu = fits.PrimaryHDU(cutout, header=header)
+    hdu.header["CUTTYPE"] = (kind, "RomanTDS SCI cutout")
+    hdu.header["MJD-OBS"] = (source["midpointMjdTai"], "Observation MJD")
+    hdu.header["FIELD"] = (source["field"], "Roman pointing field")
+    hdu.header["OBJECT"] = (int(row["object_id"]), "Roman truth object")
+    hdu.header["XTRUTH"] = (row["x"], "Truth detector X")
+    hdu.header["YTRUTH"] = (row["y"], "Truth detector Y")
+    buf = io.BytesIO()
+    hdu.writeto(buf)
+    return buf.getvalue()
+
+
+def make_roman_alert(alert_id, image_path, header, data, row, cutout_size=128, include_cutouts=True):
+    field_match = re.search(r"/([0-9]+)/Roman_TDS_", image_path)
+    field = int(field_match.group(1)) if field_match else 0
+    sca = int(header.get("SCA_NUM", 0))
+    flux = max(0.0, float(row["realized_flux"]))
+    source = make_dia_source(
+        alert_id, object_id=int(row["object_id"]), mjd=float(header["MJD-OBS"]),
+        ra=float(row["ra"]), dec=float(row["dec"]),
+        band=str(header.get("FILTER", "UNKNOWN")), flux=flux,
+    )
+    source.update({
+        "visit": field,
+        "detector": sca,
+        "x": float(row["x"]),
+        "y": float(row["y"]),
+        "field": field,
+        "sca": sca,
+        "expid": field,
+        "pid": field,
+        "scienceFlux": flux,
+        "scienceFluxErr": float(max(1.0, math.sqrt(flux))),
+        "templateFlux": None,
+        "templateFluxErr": None,
+        "apFlux": flux,
+        "apFluxErr": float(max(1.0, math.sqrt(flux))),
+    })
+    image_cutout = (
+        _roman_cutout(data, header, row, source, "SCIENCE", cutout_size)
+        if include_cutouts else None
+    )
+    return {
+        "diaSourceId": int(alert_id),
+        "observation_reason": "RomanTDS simulated detection",
+        "target_name": str(row["object_id"]),
+        "diaSource": source,
+        "prvDiaSources": None,
+        "prvDiaForcedSources": None,
+        "diaObject": make_dia_object(row["object_id"], source["ra"], source["dec"], [source]),
+        "ssSource": None,
+        "mpc_orbits": None,
+        "cutoutDifference": image_cutout,
+        "cutoutScience": image_cutout,
+        "cutoutTemplate": None,
+    }
 
 
 def nullable(t):
@@ -540,14 +695,24 @@ def make_alert(
     include_history=True,
     include_object=True,
     include_cutouts=True,
+    cutout_size=128,
     observation_mjd=None,
     object_id_base=None,
+    existing_object_id_base=None,
+    existing_object_count=None,
 ):
-    object_id = (
-        object_id_base + int(alert_id)
-        if object_id_base is not None
-        else random.randint(10_000_000, 99_999_999)
-    ) if include_object else None
+    if include_object:
+        if existing_object_id_base is not None:
+            offset = int(alert_id)
+            if existing_object_count is not None:
+                offset %= existing_object_count
+            object_id = existing_object_id_base + offset
+        elif object_id_base is not None:
+            object_id = object_id_base + int(alert_id)
+        else:
+            object_id = random.randint(10_000_000, 99_999_999)
+    else:
+        object_id = None
     current_mjd = mjd_now() if observation_mjd is None else float(observation_mjd)
     profile = _lightcurve_profile(current_mjd)
     ra = random.uniform(0.0, 360.0)
@@ -585,11 +750,13 @@ def make_alert(
             object_id=object_id,
             ra=dia_source["ra"],
             dec=dia_source["dec"],
-            sources=prv_sources + [dia_source],
+            sources=(prv_sources or []) + [dia_source],
         )
 
     if include_cutouts:
-        cutout_difference, cutout_science, cutout_template = make_fits_cutouts(dia_source, 128)
+        cutout_difference, cutout_science, cutout_template = make_fits_cutouts(
+            dia_source, cutout_size
+        )
     else:
         cutout_difference = None
         cutout_science = None
@@ -617,32 +784,194 @@ def encode_avro(schema, alert):
     return buf.getvalue()
 
 
+def produce_stream(args, schema, alert_id, max_alerts, rate, worker_index=0):
+    """Emit one producer shard.
+
+    A shard owns a disjoint contiguous ID range.  Sharding is intentionally a
+    producer-side benchmark feature: one Python process must not be mistaken
+    for the maximum rate of Redis or the downstream pipeline.
+    """
+    r = redis.Redis(
+        host=args.redis_host,
+        port=args.redis_port,
+        db=args.redis_db,
+        decode_responses=False,
+    )
+    r.ping()
+    r.set(args.schema_key, json.dumps(schema).encode("utf-8"))
+
+    roman_sources = None
+    roman_position = 0
+    if args.source == "roman":
+        roman_position = int(r.get(args.roman_cursor_key) or 0)
+        roman_sources = iter_roman_sources(
+            args.roman_images, args.roman_truth, args.roman_max_sources_per_image,
+            roman_position,
+        )
+
+    interval = 1.0 / rate
+    next_time = time.perf_counter()
+    count = 0
+    while not STOP:
+        if max_alerts and count >= max_alerts:
+            break
+
+        pending = []
+        pending_positions = []
+        while len(pending) < args.xadd_batch:
+            if max_alerts and count + len(pending) >= max_alerts:
+                break
+            current_id = r.incr(args.id_counter_key)
+            if args.source == "roman":
+                item = next(roman_sources, None)
+                if item is None:
+                    # Replay the dataset after its final detection. IDs remain
+                    # unique because they come from the durable Redis counter.
+                    roman_position = 0
+                    r.set(args.roman_cursor_key, 0)
+                    roman_sources = iter_roman_sources(
+                        args.roman_images, args.roman_truth, args.roman_max_sources_per_image
+                    )
+                    item = next(roman_sources)
+                _position, image_path, header, data, row = item
+                pending_positions.append(_position)
+                alert = make_roman_alert(
+                    current_id, image_path, header, data, row, args.cutout_size,
+                    include_cutouts=not args.no_cutouts,
+                )
+            else:
+                alert = make_alert(
+                    alert_id=current_id,
+                    include_history=args.include_history,
+                    include_object=not args.no_object,
+                    include_cutouts=not args.no_cutouts,
+                    cutout_size=args.cutout_size,
+                    object_id_base=args.object_id_base,
+                    existing_object_id_base=args.existing_object_id_base,
+                    existing_object_count=args.existing_object_count,
+                )
+            payload = encode_avro(schema, alert)
+            pending.append((current_id, payload))
+
+        pipe = r.pipeline(transaction=False)
+        for current_id, payload in pending:
+            created_utc = datetime.now(timezone.utc).isoformat().encode("utf-8")
+            pipe.xadd(
+                args.stream,
+                {
+                    b"schema": b"rapid.v01_00.alert",
+                    b"schema_key": args.schema_key.encode("utf-8"),
+                    b"diaSourceId": str(current_id).encode("utf-8"),
+                    b"created_utc": created_utc,
+                    b"payload": payload,
+                },
+                maxlen=None,
+            )
+            if args.telemetry_stream:
+                pipe.xadd(
+                    args.telemetry_stream,
+                    {b"diaSourceId": str(current_id).encode("utf-8"), b"created_utc": created_utc},
+                    maxlen=None,
+                )
+        pipe.execute()
+        if args.source == "roman" and pending_positions:
+            roman_position = pending_positions[-1] + 1
+            r.set(args.roman_cursor_key, roman_position)
+
+        count += len(pending)
+        alert_id = int(pending[-1][0]) + 1
+        if count % max(1, int(rate)) < len(pending) or count == max_alerts:
+            suffix = f" worker={worker_index}" if args.workers > 1 else ""
+            payload_kb = len(pending[-1][1]) / 1024
+            print(
+                f"sent={count} stream={args.stream}{suffix} "
+                f"last_diaSourceId={alert_id - 1} payload_kb={payload_kb:.1f}",
+                flush=True,
+            )
+
+        next_time += interval * len(pending)
+        sleep_time = next_time - time.perf_counter()
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+        else:
+            next_time = time.perf_counter()
+
+    print(f"done sent={count} worker={worker_index}" if args.workers > 1 else f"done sent={count}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=float, required=True, help="Alerts per second")
+    parser.add_argument(
+        "--source", choices=("roman", "synthetic"),
+        default=os.environ.get("PRODUCER_SOURCE", "roman"),
+        help="Alert source (default: RomanTDS simulated images)",
+    )
     parser.add_argument("--redis-host", default=db.REDIS["host"])
     parser.add_argument("--redis-port", type=int, default=db.REDIS["port"])
     parser.add_argument("--redis-db", type=int, default=db.REDIS["db"])
     parser.add_argument("--stream", default=db.REDIS_RAW_STREAM)
+    parser.add_argument("--id-counter-key", default=DEFAULT_ID_COUNTER_KEY)
+    parser.add_argument(
+        "--roman-cursor-key", default="rapid:producer:roman_cursor",
+        help="Redis key storing the next Roman truth position after restart",
+    )
+    parser.add_argument("--roman-images", default=os.environ.get("ROMAN_IMAGES", DEFAULT_ROMAN_IMAGES))
+    parser.add_argument("--roman-truth", default=os.environ.get("ROMAN_TRUTH", DEFAULT_ROMAN_TRUTH))
+    parser.add_argument(
+        "--roman-max-sources-per-image", type=int, default=1,
+        help="Roman truth detections per image; 0 means all (default: 1)",
+    )
+    parser.add_argument(
+        "--telemetry-stream", default=None,
+        help="Optional retained stream containing only emitted IDs and timestamps",
+    )
     parser.add_argument("--max-alerts", type=int, default=0, help="0 means run forever")
+    parser.add_argument(
+        "--workers", type=int, default=1,
+        help="Number of producer processes; finite runs split alert IDs across shards",
+    )
+    parser.add_argument(
+        "--xadd-batch", type=int, default=1,
+        help="Alerts per Redis pipeline transaction in each producer process",
+    )
     parser.add_argument(
         "--start-id",
         type=int,
         default=None,
         help="First diaSourceId to emit; defaults to resuming after the stream's latest diaSourceId",
     )
-    parser.add_argument("--no-history", action="store_true")
+    parser.add_argument(
+        "--include-history", action="store_true",
+        help="Include synthetic previous detections (disabled by default)",
+    )
     parser.add_argument("--no-object", action="store_true")
     parser.add_argument(
         "--object-id-base", type=int, default=None,
         help="Deterministic base for generated diaObjectId values; benchmark use",
     )
+    parser.add_argument(
+        "--existing-object-id-base", type=int, default=None,
+        help="Base diaObjectId for selecting objects preloaded in the benchmark database",
+    )
+    parser.add_argument(
+        "--existing-object-count", type=int, default=None,
+        help="Number of preloaded objects in the existing-object population",
+    )
     parser.add_argument("--no-cutouts", action="store_true")
+    parser.add_argument(
+        "--cutout-size", type=int, default=128,
+        help="Width and height of generated square FITS cutouts (default: 128)",
+    )
     parser.add_argument("--schema-key", default="rapid:schema:v01_00")
     args = parser.parse_args()
 
     if args.rate <= 0:
         raise ValueError("--rate must be > 0")
+    if args.workers <= 0 or args.xadd_batch <= 0 or args.cutout_size <= 0:
+        raise ValueError("--workers, --xadd-batch, and --cutout-size must be > 0")
+    if args.roman_max_sources_per_image < 0:
+        raise ValueError("--roman-max-sources-per-image must be >= 0")
 
     schema = load_schema()
 
@@ -656,62 +985,42 @@ def main():
     r.ping()
     r.set(args.schema_key, json.dumps(schema).encode("utf-8"))
     alert_id, start_mode = resolve_start_id(r, args.stream, args.start_id)
+    initialize_id_counter(r, args.id_counter_key, alert_id)
+    counter_value = r.get(args.id_counter_key)
+    if counter_value is not None:
+        alert_id = int(counter_value) + 1
 
     print(
-        f"producer stream={args.stream} start_diaSourceId={alert_id} mode={start_mode}",
+        f"producer source={args.source} stream={args.stream} "
+        f"start_diaSourceId={alert_id} mode={start_mode}",
         flush=True,
     )
 
-    interval = 1.0 / args.rate
-    next_time = time.perf_counter()
+    if args.workers == 1:
+        produce_stream(args, schema, alert_id, args.max_alerts, args.rate)
+        return
 
-    count = 0
-
-    while not STOP:
-        if args.max_alerts and count >= args.max_alerts:
-            break
-
-        alert = make_alert(
-            alert_id=alert_id,
-            include_history=not args.no_history,
-            include_object=not args.no_object,
-            include_cutouts=not args.no_cutouts,
-            object_id_base=args.object_id_base,
+    counts = []
+    if args.max_alerts:
+        base, remainder = divmod(args.max_alerts, args.workers)
+        counts = [base + (index < remainder) for index in range(args.workers)]
+    else:
+        counts = [0] * args.workers
+    processes = []
+    for index, count in enumerate(counts):
+        process = multiprocessing.Process(
+            target=produce_stream,
+            args=(
+                args, schema, alert_id + sum(counts[:index]), count,
+                args.rate / args.workers, index,
+            ),
         )
-
-        payload = encode_avro(schema, alert)
-
-        r.xadd(
-            args.stream,
-            {
-                b"schema": b"rapid.v01_00.alert",
-                b"schema_key": args.schema_key.encode("utf-8"),
-                b"diaSourceId": str(alert_id).encode("utf-8"),
-                b"created_utc": datetime.now(timezone.utc).isoformat().encode("utf-8"),
-                b"payload": payload,
-            },
-            maxlen=None,
-        )
-
-        count += 1
-        alert_id += 1
-
-        if count % max(1, int(args.rate)) == 0:
-            print(
-                f"sent={count} stream={args.stream} "
-                f"last_diaSourceId={alert_id - 1} "
-                f"payload_kb={len(payload) / 1024:.1f}",
-                flush=True,
-            )
-
-        next_time += interval
-        sleep_time = next_time - time.perf_counter()
-        if sleep_time > 0:
-            time.sleep(sleep_time)
-        else:
-            next_time = time.perf_counter()
-
-    print(f"done sent={count}")
+        process.start()
+        processes.append(process)
+    for process in processes:
+        process.join()
+    if any(process.exitcode != 0 for process in processes):
+        raise SystemExit("one or more producer workers failed")
 
 
 if __name__ == "__main__":
