@@ -20,6 +20,7 @@ import math
 import multiprocessing
 import os
 import random
+import secrets
 import re
 import signal
 import time
@@ -51,6 +52,7 @@ DEFAULT_START_ID = 9503000001
 DEFAULT_ROMAN_IMAGES = "/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/images/simple_model"
 DEFAULT_ROMAN_TRUTH = "/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth"
 DEFAULT_ID_COUNTER_KEY = "rapid:producer:next_dia_source_id"
+DEFAULT_ROMAN_OBJECT_MAP_KEY = "rapid:producer:roman_object_ids"
 
 
 def handle_stop(signum, frame):
@@ -126,6 +128,25 @@ def initialize_id_counter(client, key, first_id):
         # producer key.  Never lower an existing counter: that would duplicate
         # IDs from a still-running producer.
         client.set(key, requested_previous)
+
+
+def allocate_roman_object_id(client, mapping_key, claimed_key, truth_object_id):
+    """Return a random, collision-safe DiaObject ID for a truth object."""
+    truth_object_id = str(int(truth_object_id))
+    existing = client.hget(mapping_key, truth_object_id)
+    if existing is not None:
+        return int(existing)
+
+    while True:
+        # Keep IDs positive and within PostgreSQL BIGINT's signed range.
+        candidate = secrets.randbits(62) + 1
+        if client.sadd(claimed_key, candidate) != 1:
+            continue
+        if client.hsetnx(mapping_key, truth_object_id, candidate):
+            return candidate
+        existing = client.hget(mapping_key, truth_object_id)
+        if existing is not None:
+            return int(existing)
 
 
 def _roman_truth_path(image_path, image_root, truth_root):
@@ -218,14 +239,20 @@ def _roman_cutout(data, header, row, source, kind, size=128):
     return buf.getvalue()
 
 
-def make_roman_alert(alert_id, image_path, header, data, row, cutout_size=128, include_cutouts=True):
+def make_roman_alert(
+    alert_id, image_path, header, data, row, cutout_size=128,
+    include_cutouts=True, previous_sources=None, coordinates=None,
+    dia_object_id=None,
+):
     field_match = re.search(r"/([0-9]+)/Roman_TDS_", image_path)
     field = int(field_match.group(1)) if field_match else 0
     sca = int(header.get("SCA_NUM", 0))
     flux = max(0.0, float(row["realized_flux"]))
+    ra, dec = coordinates or (float(row["ra"]), float(row["dec"]))
+    dia_object_id = int(row["object_id"] if dia_object_id is None else dia_object_id)
     source = make_dia_source(
-        alert_id, object_id=int(row["object_id"]), mjd=float(header["MJD-OBS"]),
-        ra=float(row["ra"]), dec=float(row["dec"]),
+        alert_id, object_id=dia_object_id, mjd=float(header["MJD-OBS"]),
+        ra=ra, dec=dec,
         band=str(header.get("FILTER", "UNKNOWN")), flux=flux,
     )
     source.update({
@@ -248,14 +275,17 @@ def make_roman_alert(alert_id, image_path, header, data, row, cutout_size=128, i
         _roman_cutout(data, header, row, source, "SCIENCE", cutout_size)
         if include_cutouts else None
     )
+    previous_sources = list(previous_sources or [])
     return {
         "diaSourceId": int(alert_id),
         "observation_reason": "RomanTDS simulated detection",
-        "target_name": str(row["object_id"]),
+        "target_name": str(dia_object_id),
         "diaSource": source,
-        "prvDiaSources": None,
+        "prvDiaSources": previous_sources or None,
         "prvDiaForcedSources": None,
-        "diaObject": make_dia_object(row["object_id"], source["ra"], source["dec"], [source]),
+        "diaObject": make_dia_object(
+            dia_object_id, source["ra"], source["dec"], previous_sources + [source]
+        ),
         "ssSource": None,
         "mpc_orbits": None,
         "cutoutDifference": image_cutout,
@@ -802,8 +832,13 @@ def produce_stream(args, schema, alert_id, max_alerts, rate, worker_index=0):
 
     roman_sources = None
     roman_position = 0
+    roman_cycle = 0
+    roman_history = {}
+    roman_coordinates = {}
     if args.source == "roman":
         roman_position = int(r.get(args.roman_cursor_key) or 0)
+        if roman_position == 0:
+            r.delete(args.roman_object_map_key, args.roman_object_claims_key)
         roman_sources = iter_roman_sources(
             args.roman_images, args.roman_truth, args.roman_max_sources_per_image,
             roman_position,
@@ -827,6 +862,10 @@ def produce_stream(args, schema, alert_id, max_alerts, rate, worker_index=0):
                 if item is None:
                     # Replay the dataset after its final detection. IDs remain
                     # unique because they come from the durable Redis counter.
+                    roman_cycle += 1
+                    roman_history.clear()
+                    roman_coordinates.clear()
+                    r.delete(args.roman_object_map_key, args.roman_object_claims_key)
                     roman_position = 0
                     r.set(args.roman_cursor_key, 0)
                     roman_sources = iter_roman_sources(
@@ -835,10 +874,22 @@ def produce_stream(args, schema, alert_id, max_alerts, rate, worker_index=0):
                     item = next(roman_sources)
                 _position, image_path, header, data, row = item
                 pending_positions.append(_position)
+                object_id = int(row["object_id"])
+                dia_object_id = allocate_roman_object_id(
+                    r, args.roman_object_map_key, args.roman_object_claims_key, object_id
+                )
+                coordinates = roman_coordinates.setdefault(
+                    object_id,
+                    (random.uniform(0.0, 360.0), random.uniform(-60.0, 20.0)),
+                )
                 alert = make_roman_alert(
                     current_id, image_path, header, data, row, args.cutout_size,
                     include_cutouts=not args.no_cutouts,
+                    previous_sources=roman_history.get(object_id),
+                    coordinates=coordinates,
+                    dia_object_id=dia_object_id,
                 )
+                roman_history.setdefault(object_id, []).append(alert["diaSource"])
             else:
                 alert = make_alert(
                     alert_id=current_id,
@@ -919,8 +970,16 @@ def main():
     parser.add_argument("--roman-images", default=os.environ.get("ROMAN_IMAGES", DEFAULT_ROMAN_IMAGES))
     parser.add_argument("--roman-truth", default=os.environ.get("ROMAN_TRUTH", DEFAULT_ROMAN_TRUTH))
     parser.add_argument(
-        "--roman-max-sources-per-image", type=int, default=1,
-        help="Roman truth detections per image; 0 means all (default: 1)",
+        "--roman-max-sources-per-image", type=int, default=0,
+        help="Roman truth detections per image; 0 means all (default: 0)",
+    )
+    parser.add_argument(
+        "--roman-object-map-key", default=DEFAULT_ROMAN_OBJECT_MAP_KEY,
+        help="Redis hash mapping Roman truth IDs to random DiaObject IDs",
+    )
+    parser.add_argument(
+        "--roman-object-claims-key", default="rapid:producer:roman_object_id_claims",
+        help="Redis set reserving random Roman DiaObject IDs",
     )
     parser.add_argument(
         "--telemetry-stream", default=None,

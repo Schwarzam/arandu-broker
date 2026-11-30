@@ -40,7 +40,7 @@ services:
       --source ${PRODUCER_SOURCE:-roman}
       --roman-images /data/roman/images
       --roman-truth /data/roman/truth
-      --roman-max-sources-per-image ${ROMAN_MAX_SOURCES_PER_IMAGE:-1}
+      --roman-max-sources-per-image ${ROMAN_MAX_SOURCES_PER_IMAGE:-0}
 
   enricher:
     build: .
