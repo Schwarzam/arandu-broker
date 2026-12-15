@@ -13,8 +13,9 @@ SIMULATED_LATENCY_SECONDS = 0.6
 def _enrich(alert, context=None):
     source = alert["diaSource"]
     history = context.get_selected_history(alert) if context is not None else []
-    current_mjd = source.get("midpointMjdTai")
-    previous_mjds = [row.get("midpointMjdTai") for row in history if row.get("midpointMjdTai") is not None]
+    current_mjd = source.get("midpointMjd", source.get("midpointMjdTai"))
+    previous_mjds = [row.get("midpointMjd", row.get("midpointMjdTai")) for row in history]
+    previous_mjds = [value for value in previous_mjds if value is not None]
     previous_fluxes = [float(row["psfFlux"]) for row in history if row.get("psfFlux") is not None]
     baseline_days = (
         current_mjd - min(previous_mjds)

@@ -22,25 +22,25 @@ services:
       - --save
       - ""
 
-  producer:
-    build: .
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      REDIS_HOST: redis
-    depends_on:
-      - redis
-    volumes:
-      - .:/app
-      - ${ROMAN_IMAGES_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/images/simple_model}:/data/roman/images:ro
-      - ${ROMAN_TRUTH_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth}:/data/roman/truth:ro
-    command: >-
-      python3 -m arandu.producer --rate ${ALERT_RATE:-10}
-      --source ${PRODUCER_SOURCE:-roman}
-      --roman-images /data/roman/images
-      --roman-truth /data/roman/truth
-      --roman-max-sources-per-image ${ROMAN_MAX_SOURCES_PER_IMAGE:-0}
+  # producer:
+  #   build: .
+  #   restart: unless-stopped
+  #   env_file:
+  #     - .env
+  #   environment:
+  #     REDIS_HOST: redis
+  #   depends_on:
+  #     - redis
+  #   volumes:
+  #     - .:/app
+  #     - ${ROMAN_IMAGES_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/images/simple_model}:/data/roman/images:ro
+  #     - ${ROMAN_TRUTH_HOST:-/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth}:/data/roman/truth:ro
+  #   command: >-
+  #     python3 -m arandu.producer --rate ${ALERT_RATE:-10}
+  #     --source ${PRODUCER_SOURCE:-roman}
+  #     --roman-images /data/roman/images
+  #     --roman-truth /data/roman/truth
+  #     --roman-max-sources-per-image ${ROMAN_MAX_SOURCES_PER_IMAGE:-0}
 
   enricher:
     build: .
@@ -123,7 +123,7 @@ services:
     volumes:
       - .:/app
       # Must match CUTOUT_DIR in .env and the directory Nginx serves.
-      - /mnt/data/arandu/cutouts:/mnt/data/arandu/cutouts
+      - /mnt/data/ncutouts:/mnt/data/arandu/cutouts
     command: python3 -m arandu.worker
 
   speaker:
@@ -155,3 +155,5 @@ services:
     command: python3 -m arandu.monitor --interval 30 --history-file /app/data/monitor-history.jsonl
     stdin_open: true
     tty: true
+
+

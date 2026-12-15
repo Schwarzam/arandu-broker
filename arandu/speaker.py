@@ -29,7 +29,8 @@ class SpeakerHTTPError(SpeakerError):
 
 CUTOUTS = (
     ("cutoutScience", "science"),
-    ("cutoutTemplate", "template"),
+    ("cutoutReference", "reference"),
+    ("cutoutTemplate", "reference"),
     ("cutoutDifference", "difference"),
 )
 
@@ -102,7 +103,7 @@ def record_to_payload(
         "category": category,
         "ra": dia_source.get("ra"),
         "dec": dia_source.get("dec"),
-        "mjd": dia_source.get("midpointMjdTai"),
+        "mjd": dia_source.get("midpointMjd", dia_source.get("midpointMjdTai")),
         "magnitude": flux_njy_to_mag(flux),
         "filter_band": dia_source.get("band"),
         "payload": payload,

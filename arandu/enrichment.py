@@ -117,11 +117,11 @@ class EnrichmentContext:
         row_limit = self.history_limit if limit is None else limit
         query = m.DiaSource.select().where(m.DiaSource.dia_object == dia_object_id)
         if before_mjd is not None:
-            query = query.where(m.DiaSource.midpoint_mjd_tai < before_mjd)
+            query = query.where(m.DiaSource.midpoint_mjd < before_mjd)
         order = (
-            m.DiaSource.midpoint_mjd_tai.desc()
+            m.DiaSource.midpoint_mjd.desc()
             if newest_first
-            else m.DiaSource.midpoint_mjd_tai.asc()
+            else m.DiaSource.midpoint_mjd.asc()
         )
         query = query.order_by(order)
         if row_limit and row_limit > 0:
@@ -140,7 +140,7 @@ class EnrichmentContext:
             m.DiaSource.dia_object == dia_object_id
         )
         if before_mjd is not None:
-            query = query.where(m.DiaSource.midpoint_mjd_tai < before_mjd)
+            query = query.where(m.DiaSource.midpoint_mjd < before_mjd)
         return query.scalar() or 0
 
     def get_selected_history(self, alert, *, limit=None, newest_first=True):
@@ -154,14 +154,14 @@ class EnrichmentContext:
             rows = self.get_object_history(
                 dia_source.get("diaObjectId"),
                 limit=limit,
-                before_mjd=dia_source.get("midpointMjdTai"),
+                before_mjd=dia_source.get("midpointMjd", dia_source.get("midpointMjdTai")),
                 newest_first=newest_first,
             )
         else:
             db_rows = self.get_object_history(
                 dia_source.get("diaObjectId"),
                 limit=limit,
-                before_mjd=dia_source.get("midpointMjdTai"),
+                before_mjd=dia_source.get("midpointMjd", dia_source.get("midpointMjdTai")),
                 newest_first=newest_first,
             )
             seen_ids = {row.get("diaSourceId") for row in db_rows}
@@ -185,12 +185,12 @@ class EnrichmentContext:
         if self.history_mode == "db":
             return self.count_object_history(
                 dia_source.get("diaObjectId"),
-                before_mjd=dia_source.get("midpointMjdTai"),
+                before_mjd=dia_source.get("midpointMjd", dia_source.get("midpointMjdTai")),
             )
 
         db_rows = self.get_object_history(
             dia_source.get("diaObjectId"),
-            before_mjd=dia_source.get("midpointMjdTai"),
+            before_mjd=dia_source.get("midpointMjd", dia_source.get("midpointMjdTai")),
         )
         seen_ids = {row.get("diaSourceId") for row in db_rows}
         extra_payload = sum(

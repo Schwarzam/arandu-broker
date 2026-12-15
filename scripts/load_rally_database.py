@@ -62,34 +62,14 @@ def native_payload(schema, alert):
 
 
 def source_for_arandu(source):
-    """Translate Rally v00.10 names to the existing v01-shaped DB columns."""
-    if not source:
-        return None
-    result = dict(source)
-    aliases = {
-        "expId": "expid",
-        "midpointMjd": "midpointMjdTai",  # Rally is UTC; retained numerically.
-        "timeProcessedMjd": "timeProcessedMjdTai",
-        "isNegative": "isdiffpos",
-    }
-    for old, new in aliases.items():
-        if old in result and new not in result:
-            result[new] = (not result[old]) if old == "isNegative" else result[old]
-    return result
+    """Return a native Rally record; worker normalization handles snake_case."""
+    return dict(source or {})
 
 
 def object_for_arandu(obj):
     if not obj:
         return None
-    result = dict(obj)
-    for old, new in {
-        "firstDiaSourceMjd": "firstDiaSourceMjdTai",
-        "lastDiaSourceMjd": "lastDiaSourceMjdTai",
-        "validityStartMjd": "validityStartMjdTai",
-    }.items():
-        if old in result and new not in result:
-            result[new] = result[old]
-    return result
+    return dict(obj)
 
 
 def model_record(model, record):
@@ -107,7 +87,7 @@ def adapt_alert(alert):
     # Rally stores the object identifier on the top-level diaObject record;
     # v01-style Arandu rows expect the source's foreign-key field as well.
     object_id = get(alert.get("diaObject") or {}, "diaObjectId")
-    if object_id is not None and "diaObjectId" not in current:
+    if object_id is not None:
         current["diaObjectId"] = object_id
     current["diaSourceId"] = int(current_id)
 
@@ -117,7 +97,7 @@ def adapt_alert(alert):
     result["diaObject"] = model_record(m.DiaObject, object_for_arandu(alert.get("diaObject"))) if alert.get("diaObject") else None
     result["prvDiaSources"] = [model_record(m.DiaSource, source_for_arandu(row)) for row in alert.get("prvDiaSources") or []]
     result["prvDiaForcedSources"] = [model_record(m.DiaForcedSource, source_for_arandu(row)) for row in alert.get("prvDiaForcedSources") or []]
-    result["cutoutTemplate"] = alert.get("cutoutTemplate", alert.get("cutoutReference"))
+    result["cutoutReference"] = alert.get("cutoutReference", alert.get("cutoutTemplate"))
     return result
 
 
@@ -174,7 +154,7 @@ def save_cutouts(alert, cutout_dir):
     names = {
         "cutoutDifference": "difference",
         "cutoutScience": "science",
-        "cutoutReference": "template",
+        "cutoutReference": "reference",
     }
     for field, name in names.items():
         data = alert.get(field)
@@ -205,6 +185,7 @@ def main():
         m.create_all()
         create_raw_table()
         batch = []
+        raw_batch = []
         for path, record_index, alert, schema in iter_packets(
             args.rally_root, args.dataset, args.start_file, args.start_record
         ):
@@ -212,18 +193,23 @@ def main():
                 break
             if schema.get("name") != "rapid.v00_10.alert":
                 raise ValueError(f"unexpected schema {schema.get('name')!r} in {path}")
-            insert_raw(path, record_index, alert, schema, args.dataset)
             adapted = adapt_alert(alert)
             if not args.no_cutouts:
                 save_cutouts(alert, args.cutout_dir)
             batch.append(adapted)
+            raw_batch.append((path, record_index, alert, schema))
             if len(batch) >= args.batch_size:
                 ingest_batch(batch, not args.no_cutouts, args.cutout_dir, db.CUTOUT_BASE_URL)
+                for raw_args in raw_batch:
+                    insert_raw(*raw_args, args.dataset)
                 total += len(batch)
                 batch = []
+                raw_batch = []
                 print(f"loaded={total}", flush=True)
         if batch:
             ingest_batch(batch, not args.no_cutouts, args.cutout_dir, db.CUTOUT_BASE_URL)
+            for raw_args in raw_batch:
+                insert_raw(*raw_args, args.dataset)
             total += len(batch)
         print(f"done loaded={total} dataset={args.dataset}", flush=True)
     finally:

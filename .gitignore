@@ -8,6 +8,8 @@ data/cutouts/*
 *.pyc
 *.avsc
 
+dev/
+
 __pycache__/
 **/__pycache__/
 .ipynb_checkpoints/
@@ -20,3 +22,5 @@ data/monitor-history.jsonl
 data/monitor-history.jsonl
 
 paper/
+dev/load_command.txt
+scripts/load_rally_database.py

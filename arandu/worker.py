@@ -92,7 +92,7 @@ def upsert_many(model, rows, chunk_size=200):
 CUTOUTS = (
     ("cutoutDifference", "cutout_difference", "difference"),
     ("cutoutScience", "cutout_science", "science"),
-    ("cutoutTemplate", "cutout_template", "template"),
+    ("cutoutReference", "cutout_reference", "reference"),
 )
 
 SPECIAL_FIELD_MAP = {
@@ -111,16 +111,38 @@ def camel_to_snake(name):
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
+COMPAT_FIELD_MAP = {
+    # v01 synthetic packets accepted during the migration to native Rally DB
+    # names.  New Rally packets already use the left-hand/native names.
+    "midpoint_mjd_tai": "midpoint_mjd",
+    "time_processed_mjd_tai": "time_processed_mjd",
+    "first_dia_source_mjd_tai": "first_dia_source_mjd",
+    "last_dia_source_mjd_tai": "last_dia_source_mjd",
+    "expid": "exp_id",
+    "isdiffpos": "is_negative",
+    "qfit": "psf_qfit",
+    "cfit": "psf_cfit",
+    "redchi": "psf_r_chi2",
+    "npixfit": "psf_ndata",
+    "template_flux": "ref_flux",
+    "template_flux_err": "ref_flux_err",
+    "cutout_template": "cutout_reference",
+    "pass": "pass_",
+}
+
+
 def normalize_record(model, record):
     normalized = {}
     field_names = set(model._meta.fields.keys())
     for key, value in record.items():
         normalized_key = camel_to_snake(key)
+        normalized_key = COMPAT_FIELD_MAP.get(normalized_key, normalized_key)
         if normalized_key not in field_names and normalized_key.endswith("_id"):
             fk_field_name = normalized_key[:-3]
             if fk_field_name in field_names:
                 normalized_key = fk_field_name
-        normalized[normalized_key] = value
+        if normalized_key in field_names:
+            normalized[normalized_key] = value
     return normalized
 
 
@@ -182,16 +204,26 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url, cutout_st
 
     obj = alert.get("diaObject")
     if obj is not None:
-        rows[m.DiaObject].append(normalize_record(m.DiaObject, obj))
+        object_row = normalize_record(m.DiaObject, obj)
+        # Older synthetic packets only carry the centroid fields.
+        object_row.setdefault("ra0", object_row.get("ra"))
+        object_row.setdefault("dec0", object_row.get("dec"))
+        rows[m.DiaObject].append(object_row)
 
-    current_dia_source = normalize_record(m.DiaSource, alert["diaSource"])
+    current_source = dict(alert["diaSource"])
+    if obj is not None and "diaObjectId" not in current_source and "diaObjectId" in obj:
+        current_source["diaObjectId"] = obj["diaObjectId"]
+    current_dia_source = normalize_record(m.DiaSource, current_source)
     rows[m.DiaSource].append(current_dia_source)
 
     for prev in alert.get("prvDiaSources") or []:
         rows[m.DiaSource].append(normalize_record(m.DiaSource, prev))
 
     for fs in alert.get("prvDiaForcedSources") or []:
-        rows[m.DiaForcedSource].append(normalize_record(m.DiaForcedSource, fs))
+        forced = normalize_record(m.DiaForcedSource, fs)
+        if obj is not None and "diaObjectId" in obj:
+            forced.setdefault("dia_object", obj["diaObjectId"])
+        rows[m.DiaForcedSource].append(forced)
 
     ss = alert.get("ssSource")
     if ss is not None:
@@ -202,9 +234,17 @@ def build_alert_rows(alert, save_cutouts, cutout_dir, cutout_base_url, cutout_st
         rows[m.McpOrbits].append(normalize_record(m.McpOrbits, orb))
 
     dia_id = alert["diaSourceId"]
+    if "cutoutReference" not in alert and "cutoutTemplate" in alert:
+        alert = dict(alert)
+        alert["cutoutReference"] = alert.get("cutoutTemplate")
     alert_row = {
         "dia_source": dia_id,
-        "target_name": alert.get("target_name"),
+        "ss_matches": alert.get("ssMatches"),
+        "ref_star_matches": alert.get("refStarMatches"),
+        "ref_galaxy_matches": alert.get("refGalaxyMatches"),
+        "ned_matches": alert.get("nedMatches"),
+        "lvs_matches": alert.get("lvsMatches"),
+        "gaia_matches": alert.get("gaiaMatches"),
     }
     if ingested_at is not None:
         alert_row["ingested_at"] = ingested_at
