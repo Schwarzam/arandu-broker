@@ -55,6 +55,10 @@ ENRICHER_PLUGINS=arandu.enrichers.detection_quality,arandu.enrichers.simple_clas
 
 ## Add or change enrichers safely
 
+Contributor instructions are in the [community enricher guide](docs/community-enrichers.md).
+It covers the plugin contract, alert and history access, FITS cutouts, model
+versioning, and micro-batching.
+
 ## Asynchronous slow enrichment
 
 Set fast plugins in `ENRICHER_PLUGINS` and independent slow-model targets in

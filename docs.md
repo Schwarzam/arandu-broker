@@ -1,5 +1,10 @@
 # Arandu operating guide
 
+For the Roman RAPID Rally alert archive, see
+[Replaying Roman RAPID Rally alerts](docs/rapid-rally-replay.md). It documents
+the downloaded packet layout, the `rapid.v00_10.alert` schema, and the
+producer/consumer changes needed before using those packets as Arandu input.
+
 Arandu accepts survey alerts, performs fast triage, stores alerts in PostgreSQL,
 and publishes updates to AI-Scope Kafka.
 

@@ -25,6 +25,7 @@ import re
 import signal
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import fastavro
 import numpy as np
@@ -53,6 +54,8 @@ DEFAULT_ROMAN_IMAGES = "/home/astrodados4/downloads/roman_truth/roman/preview/Ro
 DEFAULT_ROMAN_TRUTH = "/home/astrodados4/downloads/roman_truth/roman/preview/RomanTDS/truth"
 DEFAULT_ID_COUNTER_KEY = "rapid:producer:next_dia_source_id"
 DEFAULT_ROMAN_OBJECT_MAP_KEY = "rapid:producer:roman_object_ids"
+DEFAULT_RALLY_ROOT = "/home/astrodados4/downloads/RAPID_RALLY"
+DEFAULT_RALLY_SCHEMA_KEY = "rapid:schema:v00_10"
 
 
 def handle_stop(signum, frame):
@@ -520,6 +523,140 @@ def load_schema():
     return fastavro.schema.load_schema_ordered(paths)
 
 
+def iter_rally_alerts(root, dataset, start_file=0, start_record=0):
+    """Yield native Rally alert records in deterministic archive order.
+
+    Each yielded item is ``(relative_path, record_index, record, schema)``.
+    The archive's Avro writer schema is returned so callers can preserve the
+    exact ``rapid.v00_10.alert`` contract instead of translating the record.
+    """
+    dataset_root = Path(root) / dataset / "packet"
+    files = sorted(dataset_root.glob("*/1/packets/*.avro"))
+    if not files:
+        raise FileNotFoundError(f"no Rally alert files found below {dataset_root}")
+    for file_index, path in enumerate(files):
+        if file_index < start_file:
+            continue
+        with path.open("rb") as stream:
+            avro = fastavro.reader(stream)
+            schema = avro.writer_schema
+            for record_index, record in enumerate(avro):
+                if file_index == start_file and record_index < start_record:
+                    continue
+                yield str(path.relative_to(root)), record_index, record, schema
+
+
+def encode_with_schema(schema, alert):
+    """Encode one alert using the schema embedded in its Rally Avro file."""
+    buf = io.BytesIO()
+    fastavro.schemaless_writer(buf, schema, alert)
+    return buf.getvalue()
+
+
+def produce_rally_stream(args):
+    """Replay native Rally Avro alerts to a Redis stream.
+
+    A run is finite unless ``--loop`` is supplied. The cursor is written only
+    after the XADD pipeline succeeds, allowing a later ``--resume`` run to
+    continue after the last committed record.
+    """
+    r = redis.Redis(
+        host=args.redis_host,
+        port=args.redis_port,
+        db=args.redis_db,
+        decode_responses=False,
+    )
+    r.ping()
+    cursor = {"file": "", "record": 0}
+    if args.rally_resume:
+        raw_cursor = r.get(args.rally_cursor_key)
+        if raw_cursor:
+            cursor = json.loads(raw_cursor)
+
+    total = 0
+    loop_number = 0
+    next_time = time.perf_counter()
+    expected_schema = None
+    while not STOP:
+        start_file = 0
+        start_record = 0
+        if cursor["file"]:
+            files = sorted(
+                (Path(args.rally_root) / args.rally_dataset / "packet").glob(
+                    "*/1/packets/*.avro"
+                )
+            )
+            relative_files = [str(path.relative_to(args.rally_root)) for path in files]
+            if cursor["file"] in relative_files:
+                start_file = relative_files.index(cursor["file"])
+                start_record = int(cursor["record"])
+
+        emitted_this_loop = 0
+        for relative_path, record_index, alert, schema in iter_rally_alerts(
+            args.rally_root,
+            args.rally_dataset,
+            start_file=start_file,
+            start_record=start_record,
+        ):
+            if STOP or (args.max_alerts and total >= args.max_alerts):
+                break
+            schema_name = schema.get("name")
+            if expected_schema is None:
+                expected_schema = schema
+                if schema_name != "rapid.v00_10.alert":
+                    raise ValueError(
+                        f"unexpected Rally schema {schema_name!r}; expected rapid.v00_10.alert"
+                    )
+                r.set(args.rally_schema_key, json.dumps(schema).encode("utf-8"))
+            elif schema != expected_schema:
+                raise ValueError(f"schema changed while reading {relative_path}")
+
+            payload = encode_with_schema(schema, alert)
+            created_utc = datetime.now(timezone.utc).isoformat().encode("utf-8")
+            r.xadd(
+                args.stream,
+                {
+                    b"schema": b"rapid.v00_10.alert",
+                    b"schema_key": args.rally_schema_key.encode("utf-8"),
+                    b"diaSourceId": str(alert["diaSourceId"]).encode("utf-8"),
+                    b"created_utc": created_utc,
+                    b"rally_file": relative_path.encode("utf-8"),
+                    b"rally_record": str(record_index).encode("utf-8"),
+                    b"payload": payload,
+                },
+                maxlen=None,
+            )
+            cursor = {"file": relative_path, "record": record_index + 1}
+            r.set(args.rally_cursor_key, json.dumps(cursor).encode("utf-8"))
+            total += 1
+            emitted_this_loop += 1
+            if total % max(1, int(args.rate)) == 0:
+                print(
+                    f"sent={total} loop={loop_number} dataset={args.rally_dataset} "
+                    f"diaSourceId={alert['diaSourceId']} file={relative_path} record={record_index}",
+                    flush=True,
+                )
+            next_time += 1.0 / args.rate
+            sleep_time = next_time - time.perf_counter()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            else:
+                next_time = time.perf_counter()
+
+        if args.max_alerts and total >= args.max_alerts:
+            break
+        if STOP or not args.rally_loop:
+            break
+        if emitted_this_loop == 0:
+            raise RuntimeError("Rally archive loop made no progress")
+        loop_number += 1
+        cursor = {"file": "", "record": 0}
+        r.set(args.rally_cursor_key, json.dumps(cursor).encode("utf-8"))
+        print(f"rally archive complete; starting loop={loop_number}", flush=True)
+
+    print(f"done sent={total} loops={loop_number + 1}", flush=True)
+
+
 def _fits_bytes(data, source, kind):
     """Serialize a synthetic cutout with enough metadata to be inspectable."""
     hdu = fits.PrimaryHDU(np.asarray(data, dtype=np.float32))
@@ -954,7 +1091,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=float, required=True, help="Alerts per second")
     parser.add_argument(
-        "--source", choices=("roman", "synthetic"),
+        "--source", choices=("roman", "synthetic", "rapid-rally"),
         default=os.environ.get("PRODUCER_SOURCE", "roman"),
         help="Alert source (default: RomanTDS simulated images)",
     )
@@ -1023,6 +1160,32 @@ def main():
         help="Width and height of generated square FITS cutouts (default: 128)",
     )
     parser.add_argument("--schema-key", default="rapid:schema:v01_00")
+    parser.add_argument(
+        "--rally-root",
+        default=os.environ.get("RALLY_ROOT", DEFAULT_RALLY_ROOT),
+        help="Local root containing the downloaded RAPID Rally datasets",
+    )
+    parser.add_argument(
+        "--rally-dataset",
+        default=os.environ.get("RALLY_DATASET", "cosmos"),
+        help="Dataset below --rally-root to replay",
+    )
+    parser.add_argument(
+        "--rally-schema-key", default=DEFAULT_RALLY_SCHEMA_KEY,
+        help="Redis key containing the native Rally Avro schema",
+    )
+    parser.add_argument(
+        "--rally-cursor-key", default="rapid:producer:rally_cursor",
+        help="Redis key storing the last successfully emitted archive position",
+    )
+    parser.add_argument(
+        "--rally-resume", action="store_true",
+        help="Resume from the Rally cursor stored in Redis",
+    )
+    parser.add_argument(
+        "--rally-loop", action="store_true",
+        help="Loop the selected Rally archive after reaching its end",
+    )
     args = parser.parse_args()
 
     if args.rate <= 0:
@@ -1031,6 +1194,12 @@ def main():
         raise ValueError("--workers, --xadd-batch, and --cutout-size must be > 0")
     if args.roman_max_sources_per_image < 0:
         raise ValueError("--roman-max-sources-per-image must be >= 0")
+
+    if args.source == "rapid-rally":
+        if args.workers != 1:
+            raise ValueError("--workers is not supported with --source rapid-rally")
+        produce_rally_stream(args)
+        return
 
     schema = load_schema()
 
